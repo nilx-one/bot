@@ -35,6 +35,15 @@ Forwarded messages, bot senders and groups are not eligible command sources. The
 - On a future verified Core login-completion event, the bot must delete *observed and deletable* prior messages best-effort (Telegram limits history deletion, including a 48-hour window), send and pin one new home panel, then edit that same panel. Never claim a whole chat was cleared. The Core callback and this post-auth transition are separate dependent work, not operational in this test UI.
 - A restarted bot reuses stored presentation metadata. Typed commands resend the panel, and an edit rejected because the panel is gone or uneditable falls back to sending it again. No restored panel proves that a session is active.
 
+## Sign-in attempts (Single Active Client)
+
+While the chat is the Bond's active client, another device that signs in asks it first (nilx-one/core `docs/client-activation.md`). The bot pulls Core's notification queue (`/api/v1/telegram/notifications/pull`, signed like login start) every five seconds and words two kinds the way every other 0x1 client does:
+
+- `activation_requested`: «Було помічено спробу увійти з {пристрій — місце}.» with **Дозволити** / **Відхилити** (forwarded to `/api/v1/telegram/activation/answer`) and **Це не ви? Змінити пароль**;
+- `sign_in_attempt_missed` (nobody answered within 15 minutes): the same text with «Ви не відповіли протягом 15 хвилин.», **Це я** (removes the message) and **Це не ви? Змінити пароль**.
+
+«Це не ви?» opens `https://auth.aiaiaiai.org/password?client_id=0x1`. Changing the password there makes Core end every session of the Bond, this chat included. Only the chat's own sender can press; delivery is at least once and acknowledged after sending. Other notification kinds stay queued for their own adapter.
+
 ## Special for seeds — verified Telegram Market channel (staged)
 
 The initial Market integration is **not a purchase button**. It establishes

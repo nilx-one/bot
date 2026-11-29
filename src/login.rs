@@ -18,6 +18,10 @@ use std::{
 /// `nilxone_api::bot_login::SIGNATURE_HEADER`.
 const SIGNATURE_HEADER: &str = "x-0x1-telegram-bot-signature";
 const START_PATH: &str = "/api/v1/telegram/login/start";
+/// Where "not you?" after a noticed sign-in attempt leads: the identity
+/// service's password change, shown for 0x1. Changing the password there
+/// signs the Bond out everywhere, this chat included.
+pub const PASSWORD_CHANGE_URL: &str = "https://auth.aiaiaiai.org/password?client_id=0x1";
 /// `nilxone_api::bot_login::CHAT_LOCATION_PATH`.
 const LOCATION_PATH: &str = "/api/v1/telegram/location";
 /// `nilxone_api::bot_login::CHAT_PROFILE_PATH`.

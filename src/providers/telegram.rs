@@ -883,6 +883,13 @@ async fn handle_callback_with_admin(
         return super::telegram_admin::handle_callback(&bot, &query, login.as_ref(), &admin_lock)
             .await;
     }
+    if query
+        .data
+        .as_deref()
+        .is_some_and(|data| data.starts_with(super::telegram_attempts::CALLBACK_PREFIX))
+    {
+        return super::telegram_attempts::handle_callback(&bot, &query, login.as_ref()).await;
+    }
     handle_callback(bot, query, state, login).await
 }
 
