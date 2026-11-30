@@ -283,17 +283,91 @@ pub async fn run(bot: Bot, gateway: LoginGateway) {
 #[derive(Deserialize)]
 struct AnsweredState {
     state: String,
+    active: bool,
+}
+
+/// What became of a press on Дозволити / Відхилити.
+#[derive(Debug, Eq, PartialEq)]
+enum Answered {
+    /// Core answered with the chat's state.
+    State { state: String, active: bool },
+    /// Core refused: no session (401), no such request (404), or it is over
+    /// or at another step (409). The question is settled either way.
+    Refused,
+    /// No answer, or Core could not answer (5xx, 429). The question stays.
+    Unavailable,
+}
+
+/// Reads the answer route's status before its body: a refusal and an outage
+/// are different things to show.
+fn read_answer(status: reqwest::StatusCode, body: &[u8]) -> Answered {
+    if status.is_success() {
+        return serde_json::from_slice::<AnsweredState>(body).map_or(
+            Answered::Unavailable,
+            |answer| Answered::State {
+                state: answer.state,
+                active: answer.active,
+            },
+        );
+    }
+    if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        Answered::Refused
+    } else {
+        Answered::Unavailable
+    }
+}
+
+async fn send_answer(gateway: &LoginGateway, answer: &Answer<'_>) -> Answered {
+    let Ok(mut response) = gateway.post_signed(ANSWER_PATH, answer).await else {
+        return Answered::Unavailable;
+    };
+    let status = response.status();
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_REPLY_BYTES - body.len() => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return Answered::Unavailable,
+        }
+    }
+    read_answer(status, &body)
+}
+
+/// The alert, whether the question is settled, and whether this chat is the
+/// active client afterwards when Core said so.
+fn outcome(approve: bool, answered: &Answered) -> (&'static str, bool, Option<bool>) {
+    match answered {
+        Answered::State { state, active } if approve && state == "active_elsewhere" => (
+            "Дозволено: гра продовжиться на тому пристрої.",
+            true,
+            Some(*active),
+        ),
+        Answered::State { active, .. } if approve => ("Запит уже не чинний.", true, Some(*active)),
+        Answered::State { active, .. } => (
+            "Відхилено. Якщо це були не ви, змініть пароль.",
+            true,
+            Some(*active),
+        ),
+        // It ran out, was answered elsewhere, or the chat signed out.
+        Answered::Refused => ("Запит уже не чинний.", true, None),
+        Answered::Unavailable => ("Сервіс тимчасово недоступний.", false, None),
+    }
 }
 
 /// A press on one of this module's buttons, from the chat's own sender.
+/// Answers whether this chat is the active client afterwards, as Core said,
+/// so the caller updates the chat's panel projection; `None` when Core said
+/// nothing about it.
 pub(super) async fn handle_callback(
     bot: &Bot,
     query: &CallbackQuery,
     gateway: Option<&LoginGateway>,
-) -> ResponseResult<()> {
+) -> ResponseResult<Option<bool>> {
     let Some(message) = query.message.as_ref().and_then(|m| m.regular_message()) else {
         bot.answer_callback_query(query.id.clone()).await?;
-        return Ok(());
+        return Ok(None);
     };
     let chat = message.chat.id;
     let actor = query.from.id.0;
@@ -304,7 +378,7 @@ pub(super) async fn handle_callback(
     let press = query.data.as_deref().and_then(parse_press);
     let (true, Some(press)) = (own_chat, press) else {
         bot.answer_callback_query(query.id.clone()).await?;
-        return Ok(());
+        return Ok(None);
     };
     let (approve, request_id) = match press {
         Press::ItWasMe => {
@@ -312,7 +386,7 @@ pub(super) async fn handle_callback(
             if bot.delete_message(chat, message.id).await.is_err() {
                 let _ = bot.edit_message_reply_markup(chat, message.id).await;
             }
-            return Ok(());
+            return Ok(None);
         }
         Press::Answer {
             approve,
@@ -323,7 +397,7 @@ pub(super) async fn handle_callback(
         bot.answer_callback_query(query.id.clone())
             .text("Сервіс тимчасово недоступний.")
             .await?;
-        return Ok(());
+        return Ok(None);
     };
     let answer = Answer {
         version: WIRE_VERSION,
@@ -333,16 +407,8 @@ pub(super) async fn handle_callback(
         request_id,
         approve,
     };
-    let (alert, settled) = match call::<AnsweredState>(gateway, ANSWER_PATH, &answer).await {
-        Ok(state) if approve && state.state == "active_elsewhere" => {
-            ("Дозволено: гра продовжиться на тому пристрої.", true)
-        }
-        Ok(_) if approve => ("Запит уже не чинний.", true),
-        Ok(_) => ("Відхилено. Якщо це були не ви, змініть пароль.", true),
-        // Refused: it ran out, was answered elsewhere, or the chat signed out.
-        Err(LoginError::Unavailable) => ("Сервіс тимчасово недоступний.", false),
-        Err(_) => ("Запит уже не чинний.", true),
-    };
+    let answered = send_answer(gateway, &answer).await;
+    let (alert, settled, now_active) = outcome(approve, &answered);
     bot.answer_callback_query(query.id.clone())
         .text(alert)
         .show_alert(true)
@@ -359,7 +425,7 @@ pub(super) async fn handle_callback(
             Err(_) => tracing::warn!("sign-in attempt message refresh failed"),
         }
     }
-    Ok(())
+    Ok(now_active)
 }
 
 #[cfg(test)]
@@ -446,6 +512,52 @@ mod tests {
         assert_eq!(
             origin(Some("Mac\nSafari"), Some("Kyiv")),
             "іншого пристрою — Kyiv"
+        );
+    }
+
+    #[test]
+    fn a_refusal_settles_and_an_outage_keeps_the_question() {
+        use reqwest::StatusCode;
+        let approved = read_answer(
+            StatusCode::OK,
+            br#"{"state":"active_elsewhere","active":false,"may_act":false}"#,
+        );
+        assert_eq!(
+            approved,
+            Answered::State {
+                state: "active_elsewhere".into(),
+                active: false
+            }
+        );
+        // Core moved the active client: the chat's projection follows it.
+        assert_eq!(
+            outcome(true, &approved),
+            (
+                "Дозволено: гра продовжиться на тому пристрої.",
+                true,
+                Some(false)
+            )
+        );
+        for refused in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
+        ] {
+            let answer = read_answer(refused, br#"{"error":{"code":"activation_step_refused"}}"#);
+            assert_eq!(answer, Answered::Refused, "{refused}");
+            assert_eq!(outcome(true, &answer), ("Запит уже не чинний.", true, None));
+        }
+        for down in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let answer = read_answer(down, b"");
+            assert_eq!(answer, Answered::Unavailable, "{down}");
+            assert!(!outcome(false, &answer).1, "the buttons stay");
+        }
+        assert_eq!(
+            read_answer(StatusCode::OK, b"not json"),
+            Answered::Unavailable
         );
     }
 
