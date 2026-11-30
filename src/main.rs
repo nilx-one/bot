@@ -5,7 +5,7 @@
 
 use nilx_one_bot::{
     login::{LoginGateway, gateway_public_key},
-    providers::{telegram::run_bot, telegram_speech},
+    providers::{telegram::run_bot, telegram_attempts, telegram_speech},
 };
 use teloxide::prelude::*;
 use tracing_subscriber::EnvFilter;
@@ -69,8 +69,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let speech_worker = login
             .clone()
             .map(|gateway| tokio::spawn(telegram_speech::run(bot.clone(), gateway)));
+        let attempts_worker = login
+            .clone()
+            .map(|gateway| tokio::spawn(telegram_attempts::run(bot.clone(), gateway)));
         let result = run_bot(bot, login).await;
         if let Some(worker) = speech_worker {
+            worker.abort();
+        }
+        if let Some(worker) = attempts_worker {
             worker.abort();
         }
         result?;

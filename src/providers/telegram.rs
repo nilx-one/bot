@@ -883,6 +883,32 @@ async fn handle_callback_with_admin(
         return super::telegram_admin::handle_callback(&bot, &query, login.as_ref(), &admin_lock)
             .await;
     }
+    if query
+        .data
+        .as_deref()
+        .is_some_and(|data| data.starts_with(super::telegram_attempts::CALLBACK_PREFIX))
+    {
+        let chat = query
+            .message
+            .as_ref()
+            .and_then(|message| message.regular_message())
+            .map(|message| message.chat.id.0);
+        let now_active =
+            super::telegram_attempts::handle_callback(&bot, &query, login.as_ref()).await?;
+        // Core owns which client is active; the panel shows what it said.
+        if let (Some(active), Some(chat)) = (now_active, chat) {
+            let mut store = state.lock().await;
+            if let Some(session) = store
+                .panels
+                .get_mut(&chat)
+                .and_then(|panel| panel.chat_session.as_mut())
+            {
+                session.active = active;
+                persist(&store);
+            }
+        }
+        return Ok(());
+    }
     handle_callback(bot, query, state, login).await
 }
 
