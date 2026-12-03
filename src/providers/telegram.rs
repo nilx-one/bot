@@ -21,7 +21,7 @@ use teloxide::{
         CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageId, WebAppInfo,
     },
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::{
     application::{PublicAction, classify_message},
@@ -36,7 +36,7 @@ const MINI_APP_URL: &str = "https://nilx.one/telegram/";
 #[cfg(not(test))]
 const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(2_500);
 #[cfg(test)]
-const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Core keeps a login five minutes before the browser step and a verified
 /// callback five more; after that the answer can only be a failure.
 const LOGIN_WAIT: Duration = Duration::from_secs(600);
@@ -89,26 +89,57 @@ fn render_panel(
     (view, keyboard)
 }
 
-/// The only normal sendMessage is creation of the first unauthenticated panel.
-/// All subsequent commands and button navigation use editMessageText.
+/// Create the main slot once. Only an explicit open may replace a panel
+/// previously confirmed missing; failed edits never send a new panel.
 async fn ensure_panel(
     bot: &Bot,
     store: &mut UiStore,
     chat_id: ChatId,
     actor_id: u64,
+    reopen: bool,
 ) -> ResponseResult<()> {
-    if store.panels.contains_key(&chat_id.0) {
+    let existing = store.panels.get(&chat_id.0);
+    if existing.is_some_and(|panel| {
+        panel.creation_pending
+            || (!panel.missing && panel.message_id > 0)
+            || (panel.missing && !reopen)
+    }) {
         return Ok(());
     }
+    let revision = existing
+        .filter(|panel| panel.message_id > 0)
+        .map_or(0, |panel| panel.revision.saturating_add(1));
     let initial = Panel::new(actor_id, 0);
-    let (view, keyboard) = render_panel(&initial, Screen::Home, None, 0);
-    let sent = bot
-        .send_message(chat_id, view.text)
-        .reply_markup(keyboard)
-        .await?;
+    let (view, keyboard) = render_panel(&initial, Screen::Home, None, revision);
     store
         .panels
-        .insert(chat_id.0, Panel::new(actor_id, sent.id.0));
+        .entry(chat_id.0)
+        .or_insert(initial)
+        .creation_pending = true;
+    persist(store);
+    let sent = match bot
+        .send_message(chat_id, view.text.clone())
+        .reply_markup(keyboard)
+        .await
+    {
+        Ok(sent) => sent,
+        Err(error) => {
+            if matches!(&error, RequestError::Api(_) | RequestError::RetryAfter(_)) {
+                store.panels.get_mut(&chat_id.0).unwrap().creation_pending = false;
+                persist(store);
+            }
+            return Err(error);
+        }
+    };
+    let panel = store.panels.get_mut(&chat_id.0).unwrap();
+    panel.creation_pending = false;
+    panel.message_id = sent.id.0;
+    panel.revision = revision;
+    panel.screen = Screen::Home;
+    panel.login_url = None;
+    panel.login_message_id = None;
+    panel.missing = false;
+    panel.last_view = Some(view);
     persist(store);
     Ok(())
 }
@@ -142,48 +173,38 @@ async fn edit_panel_text(
     let Some(panel) = store.panels.get(&chat_id.0) else {
         return Ok(());
     };
+    if panel.creation_pending || panel.message_id <= 0 {
+        return Ok(());
+    }
     let revision = panel.revision.saturating_add(1);
     let (mut view, keyboard) = render_panel(panel, screen, login_url.as_ref(), revision);
     if let Some(text) = text {
         view.text = text;
     }
+    if !panel.missing && panel.screen == screen && panel.last_view.as_ref() == Some(&view) {
+        return Ok(());
+    }
     let old_message = MessageId(panel.message_id);
-    let resend = panel.resend;
-    let edited = if resend {
-        Err(RequestError::Api(ApiError::MessageToEditNotFound))
-    } else {
-        bot.edit_message_text(chat_id, old_message, view.text.clone())
-            .reply_markup(keyboard.clone())
-            .await
-            .map(|_| ())
-    };
+    let edited = bot
+        .edit_message_text(chat_id, old_message, view.text.clone())
+        .reply_markup(keyboard)
+        .await;
     match edited {
-        Ok(()) | Err(RequestError::Api(ApiError::MessageNotModified)) => {}
-        // A typed command, or a panel that is gone (deleted) or can no
-        // longer be edited: send a new one under the latest message.
-        Err(RequestError::Api(
-            ApiError::MessageToEditNotFound
-            | ApiError::MessageCantBeEdited
-            | ApiError::MessageIdInvalid,
-        )) => {
-            let sent = bot
-                .send_message(chat_id, view.text)
-                .reply_markup(keyboard)
-                .await?;
+        Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => {}
+        Err(error @ RequestError::Api(ApiError::MessageToEditNotFound)) => {
             if let Some(panel) = store.panels.get_mut(&chat_id.0) {
-                panel.message_id = sent.id.0;
-                panel.resend = false;
+                panel.missing = true;
+                panel.last_view = None;
             }
-            // Best effort: an old panel left behind keeps stale buttons,
-            // which the revision check already ignores.
-            if resend && let Err(error) = bot.delete_message(chat_id, old_message).await {
-                tracing::debug!(%error, "cannot delete the previous Telegram panel");
-            }
+            persist(store);
+            return Err(error);
         }
         Err(error) => return Err(error),
     }
     if let Some(panel) = store.panels.get_mut(&chat_id.0) {
         panel.change_screen(screen, login_url);
+        panel.last_view = Some(view);
+        panel.missing = false;
     }
     persist(store);
     Ok(())
@@ -490,7 +511,7 @@ async fn show_profile(
     panel_at_request: (i32, u64),
     screen: Screen,
     login: Option<&LoginGateway>,
-) -> ResponseResult<()> {
+) -> ResponseResult<bool> {
     let (title, section, unavailable) = match screen {
         Screen::Bond => (
             "Bond",
@@ -507,7 +528,7 @@ async fn show_profile(
             ProfileSection::Wallet,
             "Інвентар недоступний. Спробуй /inventory ще раз.",
         ),
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     let profile = match login {
         Some(host) => profile_text(host, actor, chat.0, section).await,
@@ -524,8 +545,9 @@ async fn show_profile(
         panel.owner_id == actor && (panel.message_id, panel.revision) == panel_at_request
     }) {
         edit_panel_text(bot, &mut store, chat, screen, None, Some(text)).await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// The xPing panel text for the registry's answer. Every address and station
@@ -559,7 +581,7 @@ async fn show_market_points(
     chat: ChatId,
     actor: u64,
     panel_at_request: (i32, u64),
-) -> ResponseResult<()> {
+) -> ResponseResult<bool> {
     let text = market_points_text(crate::market::registered_market_points().await);
     let mut store = state.lock().await;
     if store.panels.get(&chat.0).is_some_and(|panel| {
@@ -574,8 +596,9 @@ async fn show_market_points(
             Some(text),
         )
         .await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Only an original live share sent by the human on their own private chat
@@ -636,6 +659,42 @@ async fn handle_edited_message(
     Ok(())
 }
 
+/// Location feedback may update its own optional slot, without overwriting
+/// the main panel or interpreting Core's result as authorization.
+async fn show_location_feedback(
+    bot: &Bot,
+    state: &SharedUi,
+    chat: ChatId,
+    actor: u64,
+    text: &str,
+) -> ResponseResult<()> {
+    let mut store = state.lock().await;
+    if store
+        .panels
+        .get(&chat.0)
+        .is_some_and(|p| p.owner_id != actor)
+    {
+        return Ok(());
+    }
+    ensure_panel(bot, &mut store, chat, actor, false).await?;
+    if store.panels[&chat.0].creation_pending {
+        return Ok(());
+    }
+    if let Some(id) = store.panels[&chat.0].location_status_id {
+        match bot.edit_message_text(chat, MessageId(id), text).await {
+            Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => return Ok(()),
+            Err(RequestError::Api(ApiError::MessageToEditNotFound)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let sent = bot.send_message(chat, text).await?;
+    if let Some(panel) = store.panels.get_mut(&chat.0) {
+        panel.location_status_id = Some(sent.id.0);
+    }
+    persist(&store);
+    Ok(())
+}
+
 async fn handle_message(
     bot: Bot,
     message: Message,
@@ -655,8 +714,7 @@ async fn handle_message(
             Err(_) => "Не вдалося надіслати геолокацію в Core.",
         };
         // Never quote, persist or log the reported coordinates in the bot.
-        bot.send_message(message.chat.id, detail).await?;
-        return Ok(());
+        return show_location_feedback(&bot, &state, message.chat.id, sender.id.0, detail).await;
     }
     let Some(action) = private_action(
         message.chat.is_private(),
@@ -666,47 +724,80 @@ async fn handle_message(
     ) else {
         return Ok(());
     };
-    let mut store = state.lock().await;
-
-    // Track observed incoming messages for later *best-effort* post-auth
-    // cleanup. Telegram cannot delete an arbitrary 48h+ chat history.
-    if let Some(panel) = store.panels.get_mut(&message.chat.id.0)
-        && panel.owner_id == sender.id.0
-    {
-        panel.track(message.id.0);
-        persist(&store);
-    }
-
-    if action == PublicAction::Ignore {
+    if action == PublicAction::Ignore || message.id.0 <= 0 {
         return Ok(());
     }
 
-    let is_first_panel = !store.panels.contains_key(&message.chat.id.0);
-    ensure_panel(&bot, &mut store, message.chat.id, sender.id.0).await?;
-    if is_first_panel {
-        if let Some(panel) = store.panels.get_mut(&message.chat.id.0) {
-            panel.track(message.id.0);
+    let chat = message.chat.id;
+    let mut store = state.lock().await;
+    if store
+        .panels
+        .get(&chat.0)
+        .is_some_and(|panel| panel.owner_id != sender.id.0 || !panel.is_new_command(message.id.0))
+    {
+        return Ok(());
+    }
+    let reopen = action == PublicAction::EnterTextClient;
+    let first_or_reopened = store
+        .panels
+        .get(&chat.0)
+        .is_none_or(|panel| panel.missing && reopen);
+    ensure_panel(&bot, &mut store, chat, sender.id.0, reopen).await?;
+    if store.panels[&chat.0].creation_pending {
+        return Ok(());
+    }
+    let Some(old_unanswered) = store
+        .panels
+        .get_mut(&chat.0)
+        .and_then(|panel| panel.accept_command(message.id.0))
+    else {
+        return Ok(());
+    };
+    persist(&store);
+    if let Some(id) = old_unanswered {
+        clear_command_message(&bot, chat, MessageId(id)).await;
+    }
+
+    let result = if first_or_reopened && reopen && login.is_none() {
+        drop(store);
+        Ok(true) // Opening the offline home already delivered a result.
+    } else {
+        render_command(&bot, &message, &state, store, action, login.as_ref()).await
+    };
+    let showed_result = matches!(&result, Ok(true));
+    {
+        let mut store = state.lock().await;
+        if let Some(panel) = store.panels.get_mut(&chat.0) {
+            panel.finish_command(message.id.0, showed_result);
         }
         persist(&store);
     }
-    if store
-        .panels
-        .get(&message.chat.id.0)
-        .is_none_or(|panel| panel.owner_id != sender.id.0)
-    {
-        return Ok(());
+    if showed_result {
+        clear_command_message(&bot, chat, message.id).await;
     }
+    result.map(|_| ())
+}
 
-    // With no gateway, the first /start already sent the offline Home panel.
-    // A configured gateway must instead start the same login as /login.
-    if is_first_panel && action == PublicAction::EnterTextClient && login.is_none() {
-        return Ok(());
+async fn clear_command_message(bot: &Bot, chat: ChatId, message: MessageId) {
+    if let Err(error) = bot.delete_message(chat, message).await {
+        tracing::debug!(%error, "cannot clear a Telegram command");
     }
-    // Answer a typed command under it, not in a panel far up or hidden.
-    if !is_first_panel && let Some(panel) = store.panels.get_mut(&message.chat.id.0) {
-        panel.resend = true;
-    }
+}
 
+async fn render_command(
+    bot: &Bot,
+    message: &Message,
+    state: &SharedUi,
+    mut store: MutexGuard<'_, UiStore>,
+    action: PublicAction,
+    login: Option<&LoginGateway>,
+) -> ResponseResult<bool> {
+    let Some(sender) = &message.from else {
+        return Ok(false);
+    };
+    if store.panels[&message.chat.id.0].missing {
+        return Ok(false);
+    }
     // A chat that already holds a session is not asked to sign in again: its
     // display projection only chooses the screen and authorizes nothing. A
     // restart forgets it, so /start then asks for sign-in again.
@@ -717,21 +808,21 @@ async fn handle_message(
 
     match action {
         PublicAction::EnterTextClient if login.is_none() => {
-            edit_panel(&bot, &mut store, message.chat.id, Screen::Home, None).await?;
+            edit_panel(bot, &mut store, message.chat.id, Screen::Home, None).await?;
         }
         PublicAction::EnterTextClient if signed_in => {
-            edit_panel(&bot, &mut store, message.chat.id, Screen::SignedIn, None).await?;
+            edit_panel(bot, &mut store, message.chat.id, Screen::SignedIn, None).await?;
         }
         PublicAction::OpenMiniApp => {
-            edit_panel(&bot, &mut store, message.chat.id, Screen::MiniApp, None).await?;
+            edit_panel(bot, &mut store, message.chat.id, Screen::MiniApp, None).await?;
         }
         PublicAction::Help => {
-            edit_panel(&bot, &mut store, message.chat.id, Screen::Help, None).await?;
+            edit_panel(bot, &mut store, message.chat.id, Screen::Help, None).await?;
         }
         PublicAction::EnterTextClient | PublicAction::StartLogin => {
             update_login(
-                &bot,
-                &state,
+                bot,
+                state,
                 &mut store,
                 message.chat.id,
                 LoginCommand {
@@ -743,7 +834,7 @@ async fn handle_message(
                         StartFailure::Unavailable
                     },
                 },
-                login.as_ref(),
+                login,
             )
             .await?;
         }
@@ -757,13 +848,13 @@ async fn handle_message(
             let panel_at_request = (panel.message_id, panel.revision);
             drop(store);
             return show_profile(
-                &bot,
-                &state,
+                bot,
+                state,
                 message.chat.id,
                 sender.id.0,
                 panel_at_request,
                 screen,
-                login.as_ref(),
+                login,
             )
             .await;
         }
@@ -771,31 +862,18 @@ async fn handle_message(
             let panel = &store.panels[&message.chat.id.0];
             let panel_at_request = (panel.message_id, panel.revision);
             drop(store);
-            return show_market_points(
-                &bot,
-                &state,
-                message.chat.id,
-                sender.id.0,
-                panel_at_request,
-            )
-            .await;
+            return show_market_points(bot, state, message.chat.id, sender.id.0, panel_at_request)
+                .await;
         }
         PublicAction::Subscription => {
-            edit_panel(
-                &bot,
-                &mut store,
-                message.chat.id,
-                Screen::Subscription,
-                None,
-            )
-            .await?;
+            edit_panel(bot, &mut store, message.chat.id, Screen::Subscription, None).await?;
         }
         PublicAction::NeedsCore => {
-            edit_panel(&bot, &mut store, message.chat.id, Screen::Unavailable, None).await?;
+            edit_panel(bot, &mut store, message.chat.id, Screen::Unavailable, None).await?;
         }
-        PublicAction::Ignore => {}
+        PublicAction::Ignore => return Ok(false),
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn handle_callback(
@@ -849,13 +927,16 @@ async fn handle_callback(
                 screen,
                 login.as_ref(),
             )
-            .await;
+            .await
+            .map(|_| ());
         }
         Some(Screen::MarketPoints) => {
             let panel = &store.panels[&chat.0];
             let panel_at_request = (panel.message_id, panel.revision);
             drop(store);
-            return show_market_points(&bot, &state, chat, query.from.id.0, panel_at_request).await;
+            return show_market_points(&bot, &state, chat, query.from.id.0, panel_at_request)
+                .await
+                .map(|_| ());
         }
         Some(Screen::ConfirmLogin) => {
             confirm_login(&bot, &mut store, chat, query.from.id.0, login.as_ref()).await?;
@@ -1369,17 +1450,29 @@ mod transport_integration_tests {
 
     #[tokio::test]
     async fn original_live_location_is_sent_to_core_without_echoing_coordinates() {
-        let (bot, start_url, server) =
-            telegram_and_core_api(vec!["location", "sendMessage"], false);
+        let (bot, start_url, server) = telegram_and_core_api(
+            vec!["location", "sendMessage", "location", "editMessageText"],
+            false,
+        );
         let host = LoginGateway::for_test(start_url);
         let (state, path) = temp_ui();
+        state.lock().await.panels.insert(42, Panel::new(42, 10));
         let mut message = serde_json::to_value(incoming(17, "")).unwrap();
         message.as_object_mut().unwrap().remove("text");
         message["location"] = json!({"latitude": 50.45, "longitude": 30.52, "live_period": 900});
         handle_message(
+            bot.clone(),
+            serde_json::from_value(message.clone()).unwrap(),
+            state.clone(),
+            Some(host.clone()),
+        )
+        .await
+        .unwrap();
+        message["message_id"] = json!(18);
+        handle_message(
             bot,
             serde_json::from_value(message).unwrap(),
-            state,
+            state.clone(),
             Some(host),
         )
         .await
@@ -1393,7 +1486,9 @@ mod transport_integration_tests {
             })
         );
         assert_eq!(requests[1].1["text"], "Поточну позицію Bond оновлено.");
-        assert!(!path.exists());
+        assert_eq!(requests[3].1["message_id"], 100);
+        assert_eq!(state.lock().await.panels[&42].message_id, 10);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -1450,7 +1545,7 @@ mod transport_integration_tests {
             let expected = if existing {
                 vec![
                     "start",
-                    "sendMessage",
+                    "editMessageText",
                     "deleteMessage",
                     "confirm",
                     "editMessageText",
@@ -1460,6 +1555,7 @@ mod transport_integration_tests {
                     "sendMessage",
                     "start",
                     "editMessageText",
+                    "deleteMessage",
                     "confirm",
                     "editMessageText",
                 ]
@@ -1505,11 +1601,9 @@ mod transport_integration_tests {
             assert!(keyboard.contains("web_app"));
             assert!(keyboard.contains("https://auth.aiaiaiai.org/0x1?"));
             assert!(!keyboard.contains("confirm_login"));
-            if existing {
-                assert_eq!(requests[2].1["message_id"], 10);
-            }
+            assert_eq!(requests[if existing { 2 } else { 3 }].1["message_id"], 11);
             let result = &requests.last().unwrap().1;
-            assert_eq!(result["message_id"], 100);
+            assert_eq!(result["message_id"], if existing { 10 } else { 100 });
             assert!(
                 result["text"]
                     .as_str()
@@ -1529,7 +1623,7 @@ mod transport_integration_tests {
     async fn start_on_a_signed_in_chat_shows_the_session_instead_of_a_new_login() {
         // No "start" or "confirm" request may reach Core.
         let (bot, start_url, server) =
-            telegram_and_core_api(vec!["sendMessage", "deleteMessage"], false);
+            telegram_and_core_api(vec!["editMessageText", "deleteMessage"], false);
         let gateway = LoginGateway::for_test(start_url);
         let (state, path) = temp_ui();
         let mut panel = Panel::new(42, 10);
@@ -1571,7 +1665,7 @@ mod transport_integration_tests {
             ("/start", "показує Core після входу через /login"),
             ("/login", "AIS-авторизація недоступна"),
         ] {
-            let (bot, server) = telegram_api(vec!["sendMessage", "deleteMessage"]);
+            let (bot, server) = telegram_api(vec!["editMessageText", "deleteMessage"]);
             let (state, path) = temp_ui();
             state.lock().await.panels.insert(42, Panel::new(42, 10));
             handle_message(
@@ -1597,61 +1691,105 @@ mod transport_integration_tests {
     }
 
     #[tokio::test]
-    async fn a_typed_command_answers_under_it_and_removes_the_old_panel() {
-        // After "clear history for me" the old panel still exists for the
-        // bot: editing it succeeds and the owner sees nothing.
-        let (bot, server) = telegram_api(vec!["sendMessage", "deleteMessage"]);
+    async fn a_typed_command_edits_the_anchor_and_only_clears_its_input() {
+        let (bot, server) = telegram_api(vec!["editMessageText", "deleteMessage", "deleteMessage"]);
         let (state, path) = temp_ui();
         state.lock().await.panels.insert(42, Panel::new(42, 10));
-        handle_message(bot, incoming(11, "/help"), state.clone(), None)
+        handle_message(bot.clone(), incoming(11, "/help"), state.clone(), None)
+            .await
+            .unwrap();
+        handle_message(bot.clone(), incoming(12, "/help"), state.clone(), None)
+            .await
+            .unwrap();
+        handle_message(bot, incoming(12, "/help"), state.clone(), None)
             .await
             .unwrap();
         let requests = server.join().unwrap();
-        assert_eq!(requests[0].0, "sendMessage");
+        assert_eq!(requests[0].1["message_id"], 10);
         assert!(requests[0].1["text"].as_str().unwrap().contains("Допомога"));
-        assert_eq!(requests[1].0, "deleteMessage");
-        assert_eq!(requests[1].1["message_id"], 10);
+        assert_eq!(requests[1].1["message_id"], 11);
+        assert_eq!(requests[2].1["message_id"], 12);
         let store = state.lock().await;
         let panel = store.panels.get(&42).unwrap();
-        assert_eq!(panel.message_id, 100, "later edits target the new panel");
+        assert_eq!(panel.message_id, 10);
         assert_eq!(panel.screen, Screen::Help);
-        assert!(!panel.resend);
+        assert_eq!(panel.revision, 1, "an identical view did not edit again");
         drop(store);
         let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
-    async fn a_button_on_a_deleted_panel_sends_it_again_instead_of_going_silent() {
+    async fn a_confirmed_missing_panel_waits_for_a_deliberate_reopen() {
         let (bot, server) = telegram_api_with(
-            vec!["answerCallbackQuery", "editMessageText", "sendMessage"],
+            vec![
+                "answerCallbackQuery",
+                "editMessageText",
+                "deleteMessage",
+                "sendMessage",
+                "deleteMessage",
+                "deleteMessage",
+            ],
             true,
         );
         let (state, path) = temp_ui();
         state.lock().await.panels.insert(42, Panel::new(42, 10));
-        handle_callback(bot, callback(10, "ui:0:help"), state.clone(), None)
+        assert!(
+            handle_callback(bot.clone(), callback(10, "ui:0:help"), state.clone(), None)
+                .await
+                .is_err()
+        );
+        assert!(state.lock().await.panels[&42].missing);
+        // Two ordinary commands cannot recreate the panel. The second one
+        // clears the first unanswered command, but also has no visible result.
+        for id in [11, 12] {
+            handle_message(bot.clone(), incoming(id, "/help"), state.clone(), None)
+                .await
+                .unwrap();
+        }
+        handle_message(bot, incoming(13, "/start"), state.clone(), None)
             .await
             .unwrap();
         let requests = server.join().unwrap();
         assert_eq!(requests[1].1["message_id"], 10);
-        assert_eq!(requests[2].0, "sendMessage");
+        assert_eq!(requests[2].1["message_id"], 11);
+        assert_eq!(requests[3].0, "sendMessage");
+        assert_eq!(requests[4].1["message_id"], 12);
+        assert_eq!(requests[5].1["message_id"], 13);
         let store = state.lock().await;
         let panel = store.panels.get(&42).unwrap();
         assert_eq!(panel.message_id, 100);
-        assert_eq!(panel.screen, Screen::Help);
+        assert!(!panel.missing);
+        assert_eq!(panel.screen, Screen::Home);
         drop(store);
         let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
+    async fn an_uncertain_creation_is_not_repeated_by_a_new_start() {
+        let (bot, server) = telegram_api(vec![]);
+        let (state, path) = temp_ui();
+        let mut panel = Panel::new(42, 0);
+        panel.creation_pending = true;
+        state.lock().await.panels.insert(42, panel);
+        handle_message(bot, incoming(11, "/start"), state.clone(), None)
+            .await
+            .unwrap();
+        assert!(server.join().unwrap().is_empty());
+        assert!(state.lock().await.panels[&42].creation_pending);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn open_renders_native_webview_button_without_session_data() {
-        let (bot, server) = telegram_api(vec!["sendMessage", "editMessageText"]);
+        let (bot, server) = telegram_api(vec!["sendMessage", "editMessageText", "deleteMessage"]);
         let (state, path) = temp_ui();
         handle_message(bot, incoming(10, "/open"), state.clone(), None)
             .await
             .unwrap();
 
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].1["message_id"], 10);
         assert_eq!(requests[0].0, "sendMessage");
         assert_eq!(requests[1].0, "editMessageText");
         assert_eq!(requests[1].1["message_id"], 100);
@@ -1678,11 +1816,12 @@ mod transport_integration_tests {
     async fn real_message_handler_reuses_one_panel_and_never_fakes_core_data() {
         let (bot, server) = telegram_api(vec![
             "sendMessage",
-            "sendMessage",
             "deleteMessage",
-            "sendMessage",
+            "editMessageText",
             "deleteMessage",
-            "sendMessage",
+            "editMessageText",
+            "deleteMessage",
+            "editMessageText",
             "deleteMessage",
         ]);
         let (state, path) = temp_ui();
@@ -1696,22 +1835,15 @@ mod transport_integration_tests {
             .await
             .unwrap();
 
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 7);
-        // One panel at a time: each typed command sends it under the command
-        // and deletes the previous one.
-        let panels: Vec<_> = requests
-            .iter()
-            .filter(|(method, _)| method == "sendMessage")
-            .collect();
-        for (method, _) in requests.iter().skip(1).step_by(2) {
-            assert_eq!(method, "sendMessage");
+        let all = server.join().unwrap();
+        assert_eq!(all.len(), 8);
+        for (index, id) in [10, 11, 12, 13].into_iter().enumerate() {
+            assert_eq!(all[index * 2 + 1].1["message_id"], id);
+            if index != 0 {
+                assert_eq!(all[index * 2].1["message_id"], 100);
+            }
         }
-        for (method, body) in requests.iter().skip(2).step_by(2) {
-            assert_eq!(method, "deleteMessage");
-            assert_eq!(body["message_id"], 100);
-        }
-        let requests: Vec<_> = panels.into_iter().cloned().collect();
+        let requests: Vec<_> = all.into_iter().step_by(2).collect();
         assert!(
             requests[1].1["text"]
                 .as_str()
