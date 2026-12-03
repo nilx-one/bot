@@ -3,6 +3,8 @@
 
 //! Entrypoint for the 0x1 Telegram bot.
 
+mod admin_export;
+
 use nilx_one_bot::{
     login::{LoginGateway, gateway_public_key},
     providers::{telegram::run_bot, telegram_attempts, telegram_speech},
@@ -18,32 +20,32 @@ fn matches_production_bot(actual: Option<&str>) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (check_only, public_key_only, check_gateway) =
-        match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-            [] => (false, false, false),
-            [flag] if flag == "--check" => (true, false, false),
-            [flag] if flag == "--gateway-public-key" => (true, true, false),
-            [flag] if flag == "--check-gateway" => (true, false, true),
-            _ => {
-                return Err(std::io::Error::other(
-                    "Usage: nilx-one-bot [--check|--gateway-public-key|--check-gateway]",
-                )
-                .into());
-            }
-        };
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("nilx_one_bot=info")),
-        )
-        .init();
+    let flags = std::env::args().skip(1).collect::<Vec<_>>();
+    let export_capability =
+        matches!(flags.as_slice(), [flag] if flag == "--operator-export-capability");
+    let export = match flags.as_slice() {
+        [flag] if flag == "--operator-export-preview" => Some(false),
+        [flag] if flag == "--operator-export-send" => Some(true),
+        _ => None,
+    };
+    let (check_only, public_key_only, check_gateway) = match flags.as_slice() {
+        [] => (false, false, false),
+        [_] if export_capability || export.is_some() => (true, false, false),
+        [flag] if flag == "--check" => (true, false, false),
+        [flag] if flag == "--gateway-public-key" => (true, true, false),
+        [flag] if flag == "--check-gateway" => (true, false, true),
+        _ => {
+            return Err(std::io::Error::other(
+                "Usage: nilx-one-bot [--check|--gateway-public-key|--check-gateway]",
+            )
+            .into());
+        }
+    };
 
     let token = std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
     if token.trim().is_empty() {
         return Err(std::io::Error::other("TELEGRAM_BOT_TOKEN is required").into());
     }
-    let login = LoginGateway::from_env(&token).map_err(std::io::Error::other)?;
     let bot = Bot::new(token.clone());
     let me = bot
         .get_me()
@@ -52,6 +54,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !matches_production_bot(me.user.username.as_deref()) {
         return Err(std::io::Error::other("TELEGRAM_BOT_TOKEN must belong to @nilxone_bot").into());
     }
+    if export_capability {
+        println!("0x1-admin-export-v1 {}", me.user.id.0);
+        return Ok(());
+    }
+    if let Some(send) = export {
+        admin_export::run(&bot, me.user.id.0, send).await?;
+        return Ok(());
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("nilx_one_bot=info")),
+        )
+        .init();
+
+    let login = LoginGateway::from_env(&token).map_err(std::io::Error::other)?;
     if public_key_only {
         let public_key = gateway_public_key(&token).map_err(std::io::Error::other)?;
         // Only print verified public metadata. No token, seed or signature.
