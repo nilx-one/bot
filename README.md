@@ -211,3 +211,14 @@ Every green Full CI on `master` attests the static bot binary it verified (artif
 - it replaces the running login host and bot on `edge-dev-1` with Infra's `deploy/telegram-runtime/upgrade.sh`.
 
 This repository holds no SSH key, token or webhook secret for Infra.
+
+### Manual administrator directory delivery
+
+The on-host operator may invoke the Bot binary with
+`--operator-export-preview` or `--operator-export-send`, with a transient
+versioned report on local stdin. This is not a Telegram command or a network
+gateway. The authorized edge workflow resolves recipients from current 0x1
+roles and verified sessions. The Bot has no database access; it verifies the
+actual bot and each private chat before delivery, sends a protected text
+file, and returns only aggregate counts. The Bot does not persist or log
+the addresses or chat IDs and does not automatically retry uncertain sends.
