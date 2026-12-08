@@ -74,6 +74,15 @@ impl Handoff {
     }
 }
 
+/// One address per line; empty when there is none.
+fn document_of(addresses: &[String]) -> Vec<u8> {
+    if addresses.is_empty() {
+        Vec::new()
+    } else {
+        (addresses.join("\n") + "\n").into_bytes()
+    }
+}
+
 pub async fn run(bot: &Bot, verified_bot_id: u64, send: bool) -> io::Result<()> {
     let handoff = Handoff::read(io::stdin().lock(), epoch()?)?;
     if handoff.bot_id != verified_bot_id {
@@ -87,11 +96,7 @@ pub async fn run(bot: &Bot, verified_bot_id: u64, send: bool) -> io::Result<()> 
         skipped: 0,
         unconfirmed: 0,
     };
-    let document = if handoff.addresses.is_empty() {
-        Vec::new()
-    } else {
-        (handoff.addresses.join("\n") + "\n").into_bytes()
-    };
+    let document = document_of(&handoff.addresses);
     for id in handoff.chat_ids.iter().copied().map(ChatId) {
         let private = bot
             .get_chat(id)
@@ -102,6 +107,12 @@ pub async fn run(bot: &Bot, verified_bot_id: u64, send: bool) -> io::Result<()> 
             continue;
         }
         receipt.ready += 1;
+        // Telegram refuses an empty document: with no address there is
+        // nothing to deliver, so nothing is sent and nothing is uncertain.
+        if send && document.is_empty() {
+            receipt.skipped += 1;
+            continue;
+        }
         if send {
             let file = InputFile::memory(document.clone()).file_name("0x1-pub-dress.txt");
             let delivered = bot
@@ -137,6 +148,15 @@ mod tests {
         assert_eq!(handoff.addresses, ["0x1небо"]);
         assert!(Handoff::read(payload.as_bytes(), 131).is_err());
         assert!(Handoff::read(payload.as_bytes(), 4).is_err());
+    }
+
+    #[test]
+    fn an_empty_projection_is_an_empty_document_and_a_list_is_one_per_line() {
+        assert!(document_of(&[]).is_empty());
+        assert_eq!(
+            document_of(&["0x1a".to_owned(), "0x1b".to_owned()]),
+            b"0x1a\n0x1b\n"
+        );
     }
 
     #[test]

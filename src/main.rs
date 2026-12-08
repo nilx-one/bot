@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [flag] if flag == "--check-gateway" => (true, false, true),
         _ => {
             return Err(std::io::Error::other(
-                "Usage: nilx-one-bot [--check|--gateway-public-key|--check-gateway]",
+                "Usage: nilx-one-bot [--check|--gateway-public-key|--check-gateway|--operator-export-capability|--operator-export-preview|--operator-export-send]",
             )
             .into());
         }
