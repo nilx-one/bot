@@ -90,7 +90,10 @@ fn render_panel(
 }
 
 /// Create the main slot once. Only an explicit open may replace a panel
-/// previously confirmed missing; failed edits never send a new panel.
+/// previously confirmed missing, or one whose creation had an unknown
+/// outcome; failed edits and ordinary commands never send a new panel. If an
+/// uncertain creation did arrive after all, that message keeps an outdated
+/// id, so the callback check ignores its buttons.
 async fn ensure_panel(
     bot: &Bot,
     store: &mut UiStore,
@@ -100,9 +103,8 @@ async fn ensure_panel(
 ) -> ResponseResult<()> {
     let existing = store.panels.get(&chat_id.0);
     if existing.is_some_and(|panel| {
-        panel.creation_pending
-            || (!panel.missing && panel.message_id > 0)
-            || (panel.missing && !reopen)
+        let unresolved = panel.missing || panel.creation_pending;
+        (!unresolved && panel.message_id > 0) || (unresolved && !reopen)
     }) {
         return Ok(());
     }
@@ -741,7 +743,7 @@ async fn handle_message(
     let first_or_reopened = store
         .panels
         .get(&chat.0)
-        .is_none_or(|panel| panel.missing && reopen);
+        .is_none_or(|panel| (panel.missing || panel.creation_pending) && reopen);
     ensure_panel(&bot, &mut store, chat, sender.id.0, reopen).await?;
     if store.panels[&chat.0].creation_pending {
         return Ok(());
@@ -1765,18 +1767,29 @@ mod transport_integration_tests {
     }
 
     #[tokio::test]
-    async fn an_uncertain_creation_is_not_repeated_by_a_new_start() {
-        let (bot, server) = telegram_api(vec![]);
+    async fn an_uncertain_creation_waits_for_a_deliberate_start() {
+        // An ordinary command never resolves it; /start does, once.
+        let (bot, server) = telegram_api(vec!["sendMessage", "deleteMessage"]);
         let (state, path) = temp_ui();
         let mut panel = Panel::new(42, 0);
         panel.creation_pending = true;
         state.lock().await.panels.insert(42, panel);
-        handle_message(bot, incoming(11, "/start"), state.clone(), None)
+        handle_message(bot.clone(), incoming(11, "/help"), state.clone(), None)
             .await
             .unwrap();
-        assert!(server.join().unwrap().is_empty());
         assert!(state.lock().await.panels[&42].creation_pending);
-        assert!(!path.exists());
+        handle_message(bot, incoming(12, "/start"), state.clone(), None)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].0, "sendMessage");
+        assert_eq!(requests[1].1["message_id"], 12);
+        let store = state.lock().await;
+        let panel = &store.panels[&42];
+        assert!(!panel.creation_pending);
+        assert_eq!(panel.message_id, 100);
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
