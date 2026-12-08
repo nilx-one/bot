@@ -95,7 +95,7 @@ pub enum Button {
     OpenMiniApp,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub text: String,
     pub rows: Vec<Vec<Button>>,
@@ -120,11 +120,23 @@ pub struct Panel {
     /// not authority: Core decides again on every request.
     #[serde(skip)]
     pub chat_session: Option<ChatSession>,
-    /// A typed command asks for the panel under it: the old one may be far
-    /// up, or gone from the owner's view after "clear history for me", where
-    /// editing still succeeds but nobody sees it.
+    /// Only a definite provider "message not found" sets this bit.
+    #[serde(default)]
+    pub missing: bool,
+    /// A send with unknown outcome must not be blindly retried.
+    #[serde(default)]
+    pub creation_pending: bool,
+    /// The last accepted command and the last finished command with no result.
+    #[serde(default)]
+    latest_command: Option<i32>,
+    #[serde(default)]
+    unanswered_command: Option<i32>,
+    /// Optional location feedback, separate from the one main panel.
+    #[serde(default)]
+    pub location_status_id: Option<i32>,
+    /// Rendered presentation is not persisted (login URLs can be embedded).
     #[serde(skip)]
-    pub resend: bool,
+    pub last_view: Option<View>,
 }
 
 impl Panel {
@@ -139,7 +151,33 @@ impl Panel {
             login_url: None,
             login_message_id: None,
             chat_session: None,
-            resend: false,
+            missing: false,
+            creation_pending: false,
+            latest_command: None,
+            unanswered_command: None,
+            location_status_id: None,
+            last_view: None,
+        }
+    }
+
+    /// Returns the prior unanswered command, if any. A replay or a late
+    /// delivery from before the newest accepted command cannot replace it.
+    pub fn accept_command(&mut self, id: i32) -> Option<Option<i32>> {
+        if !self.is_new_command(id) {
+            return None;
+        }
+        self.latest_command = Some(id);
+        Some(self.unanswered_command.take())
+    }
+
+    #[must_use]
+    pub fn is_new_command(&self, id: i32) -> bool {
+        id > 0 && self.latest_command.is_none_or(|latest| id > latest)
+    }
+
+    pub fn finish_command(&mut self, id: i32, showed_result: bool) {
+        if self.latest_command == Some(id) {
+            self.unanswered_command = (!showed_result).then_some(id);
         }
     }
 
@@ -161,7 +199,11 @@ impl Panel {
         message_id: i32,
         data: &str,
     ) -> Option<Screen> {
-        if requester_id != self.owner_id || message_id != self.message_id {
+        if self.missing
+            || self.creation_pending
+            || requester_id != self.owner_id
+            || message_id != self.message_id
+        {
             return None;
         }
         let mut fields = data.split(':');
@@ -397,6 +439,19 @@ mod tests {
             panel.callback_target(42, 10, "ui:1:subscription"),
             Some(Screen::Subscription)
         );
+    }
+
+    #[test]
+    fn unfinished_commands_are_not_cleanup_candidates_and_replays_are_ignored() {
+        let mut panel = Panel::new(42, 10);
+        assert_eq!(panel.accept_command(11), Some(None));
+        assert_eq!(panel.accept_command(11), None);
+        assert_eq!(panel.accept_command(12), Some(None));
+        panel.finish_command(11, false);
+        panel.finish_command(12, false);
+        assert_eq!(panel.accept_command(13), Some(Some(12)));
+        panel.finish_command(13, true);
+        assert_eq!(panel.accept_command(14), Some(None));
     }
 
     #[test]
