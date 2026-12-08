@@ -102,17 +102,13 @@ pub async fn run(bot: &Bot, verified_bot_id: u64, send: bool) -> io::Result<()> 
             .get_chat(id)
             .await
             .is_ok_and(|chat| chat.id == id && chat.is_private());
-        if !private || !handoff.is_fresh(epoch()?) {
+        // Telegram refuses an empty document: with no address there is
+        // nothing to deliver, so the chat is skipped and nothing is uncertain.
+        if !private || !handoff.is_fresh(epoch()?) || (send && document.is_empty()) {
             receipt.skipped += 1;
             continue;
         }
         receipt.ready += 1;
-        // Telegram refuses an empty document: with no address there is
-        // nothing to deliver, so nothing is sent and nothing is uncertain.
-        if send && document.is_empty() {
-            receipt.skipped += 1;
-            continue;
-        }
         if send {
             let file = InputFile::memory(document.clone()).file_name("0x1-pub-dress.txt");
             let delivered = bot
