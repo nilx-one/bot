@@ -843,7 +843,7 @@ dependencies = [
 [[package]]
 name = "nilxone-contracts"
 version = "0.1.0"
-source = "git+https://github.com/nilx-one/core?rev=cff7a1e7c92351bd70106adb07a8ef4b8592b6ef#cff7a1e7c92351bd70106adb07a8ef4b8592b6ef"
+source = "git+https://github.com/nilx-one/core?rev=f3adc429f71f0de5c44bb11119a6fe495b825499#f3adc429f71f0de5c44bb11119a6fe495b825499"
 dependencies = [
  "idna",
  "idna_adapter",
