@@ -18,11 +18,12 @@ use nilxone_contracts::vector_tile::{
     MIN_WALK_TILE_ZOOM, RoadTile, TileId, build_walk_graph_from_tiles,
 };
 use nilxone_contracts::walk_graph::{
-    LonLat, SNAP_DISTANCE_M, WalkGraph, reach_from, snap_candidates,
+    LonLat, SNAP_DISTANCE_M, WalkGraph, WalkRoute, reach_from, route_on_graph, snap_candidates,
 };
 use nilxone_contracts::{
-    AVAIA_SPECIAL_PICKUP_WALK_RADIUS_METERS, GEO_COORDINATE_E7_SCALE, GeoCoordinate,
-    SpecialPickupChoices, SpecialPickupRequest, distance_meters, special_pickup_choices,
+    AVAIA_SPECIAL_PICKUP_WALK_RADIUS_METERS, AvaiaWalk, AvaiaWalkError, GEO_COORDINATE_E7_SCALE,
+    GeoCoordinate, SpecialPickupChoices, SpecialPickupRequest, distance_meters,
+    special_pickup_choices,
 };
 
 use crate::pmtiles::{ArchiveError, HttpRangeSource, MapArchive, RangeSource};
@@ -46,6 +47,9 @@ pub enum WalkError {
     Tile(&'static str),
     /// The ends are too far apart for a bounded read.
     TooManyTiles,
+    /// No authorized off-graph connector has been provided.
+    ApproachRequired,
+    Progress(AvaiaWalkError),
 }
 
 impl From<ArchiveError> for WalkError {
@@ -104,6 +108,16 @@ pub async fn walk_route_available<S: RangeSource + Sync>(
     from: GeoCoordinate,
     to: GeoCoordinate,
 ) -> Result<bool, WalkError> {
+    Ok(pedestrian_route(archive, from, to).await?.is_some())
+}
+
+/// Plan the actual on-graph polyline from road tiles, without MapLibre.
+/// Its ends are snapped approach points, not claimed physical locations.
+pub async fn pedestrian_route<S: RangeSource + Sync>(
+    archive: &MapArchive<S>,
+    from: GeoCoordinate,
+    to: GeoCoordinate,
+) -> Result<Option<WalkRoute>, WalkError> {
     let (from, to) = (lon_lat(from), lon_lat(to));
     let mut fetched = Vec::new();
     for tile in covering_tiles(from, to)? {
@@ -117,34 +131,58 @@ pub async fn walk_route_available<S: RangeSource + Sync>(
         .collect();
     let graph =
         build_walk_graph_from_tiles(&tiles).map_err(|error| WalkError::Tile(error.code()))?;
-    Ok(joined(&graph, from, to))
+    Ok(connected_route(&graph, from, to))
 }
 
 /// The most snap candidates tried at each end; nearest first.
 const MAX_SNAP_CANDIDATES: usize = 8;
 
-fn joined(graph: &WalkGraph, from: LonLat, to: LonLat) -> bool {
-    let ends: Vec<[usize; 2]> = snap_candidates(graph, to, SNAP_DISTANCE_M)
+fn connected_route(graph: &WalkGraph, from: LonLat, to: LonLat) -> Option<WalkRoute> {
+    let ends: Vec<_> = snap_candidates(graph, to, SNAP_DISTANCE_M)
         .into_iter()
         .take(MAX_SNAP_CANDIDATES)
-        .map(|end| {
-            let edge = graph.edges[end.edge];
-            [edge.a, edge.b]
-        })
         .collect();
     if ends.is_empty() {
-        return false;
+        return None;
     }
-    snap_candidates(graph, from, SNAP_DISTANCE_M)
+    for start in snap_candidates(graph, from, SNAP_DISTANCE_M)
         .into_iter()
         .take(MAX_SNAP_CANDIDATES)
-        .any(|start| {
-            // A start on the same edge as an end reaches that edge's nodes.
-            let reach = reach_from(graph, &start, f64::INFINITY, None);
-            ends.iter()
-                .flatten()
-                .any(|&node| reach.cost.get(node).is_some_and(|cost| cost.is_finite()))
-        })
+    {
+        let reach = reach_from(graph, &start, f64::INFINITY, None);
+        for end in &ends {
+            let edge = graph.edges[end.edge];
+            let reachable = [edge.a, edge.b]
+                .iter()
+                .any(|&node| reach.cost.get(node).is_some_and(|cost| cost.is_finite()));
+            if !reachable {
+                continue;
+            }
+            if let Some(route) = route_on_graph(graph, &start, end, None) {
+                return Some(route);
+            }
+        }
+    }
+    None
+}
+
+/// Prepare a Core movement trajectory from an already verified in-world
+/// position and a host-resolved destination. No chat command calls this yet:
+/// the authoritative active-session and checkpoint contracts are required.
+/// A snapped start cannot teleport the body from its accepted position.
+pub async fn prepare_avaia_walk<S: RangeSource + Sync>(
+    archive: &MapArchive<S>,
+    from: GeoCoordinate,
+    to: GeoCoordinate,
+) -> Result<Option<AvaiaWalk>, WalkError> {
+    let Some(route) = pedestrian_route(archive, from, to).await? else {
+        return Ok(None);
+    };
+    let walk = AvaiaWalk::from_route(&route).map_err(WalkError::Progress)?;
+    if walk.progress().coordinate != from {
+        return Err(WalkError::ApproachRequired);
+    }
+    Ok(Some(walk))
 }
 
 fn lon_lat(at: GeoCoordinate) -> LonLat {
@@ -289,6 +327,42 @@ mod tests {
         assert!(choices.offer_xping);
         assert!(choices.suggest_avaia_walk);
         assert!(choices.avaia_distance_m.is_some_and(|d| d < 300));
+    }
+
+    #[tokio::test]
+    async fn headless_route_progress_follows_the_road_turn() {
+        let archive = kyiv(&[
+            [(1000, 1000), (1400, 1000)],
+            [(1400, 1000), (1400, 1400)],
+        ])
+        .await;
+        let from = at(1000.0, 1000.0);
+        let to = at(1400.0, 1400.0);
+        let mut walk = prepare_avaia_walk(&archive, from, to)
+            .await
+            .unwrap()
+            .unwrap();
+        let start = walk.progress();
+        assert_eq!(start.coordinate, from);
+        assert!(!start.arrived);
+        let moving = walk.advance(20_000).unwrap();
+        assert_ne!(moving.coordinate, from);
+        assert_eq!(moving.coordinate.latitude_e7(), from.latitude_e7());
+        assert_eq!(walk.progress(), moving);
+        let end = walk.advance(start.remaining_ms).unwrap();
+        assert!(end.arrived);
+        assert_eq!(end.coordinate, to);
+    }
+
+    #[tokio::test]
+    async fn headless_route_cannot_teleport_to_a_snap_point() {
+        let archive = kyiv(&[[(1000, 1000), (1400, 1000)]]).await;
+        let from = at(1000.0, 1020.0);
+        let to = at(1400.0, 1000.0);
+        assert!(matches!(
+            prepare_avaia_walk(&archive, from, to).await,
+            Err(WalkError::ApproachRequired)
+        ));
     }
 
     #[tokio::test]
