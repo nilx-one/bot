@@ -331,11 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn headless_route_progress_follows_the_road_turn() {
-        let archive = kyiv(&[
-            [(1000, 1000), (1400, 1000)],
-            [(1400, 1000), (1400, 1400)],
-        ])
-        .await;
+        let archive = kyiv(&[[(1000, 1000), (1400, 1000)], [(1400, 1000), (1400, 1400)]]).await;
         let from = at(1000.0, 1000.0);
         let to = at(1400.0, 1400.0);
         let mut walk = prepare_avaia_walk(&archive, from, to)
