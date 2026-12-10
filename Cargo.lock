@@ -210,18 +210,18 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cpufeatures"
-version = "0.3.1"
+version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cpufeatures"
-version = "0.2.17"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
@@ -957,7 +957,7 @@ dependencies = [
 [[package]]
 name = "nilxone-contracts"
 version = "0.1.0"
-source = "git+https://github.com/nilx-one/core?rev=f3adc429f71f0de5c44bb11119a6fe495b825499#f3adc429f71f0de5c44bb11119a6fe495b825499"
+source = "git+https://github.com/nilx-one/core?rev=77e7a73929de46a3e1b4bca830626baac45f8031#77e7a73929de46a3e1b4bca830626baac45f8031"
 dependencies = [
  "idna",
  "idna_adapter",
@@ -975,7 +975,7 @@ dependencies = [
 [[package]]
 name = "nilxone-procedural-map"
 version = "0.1.0"
-source = "git+https://github.com/nilx-one/core?rev=f3adc429f71f0de5c44bb11119a6fe495b825499#f3adc429f71f0de5c44bb11119a6fe495b825499"
+source = "git+https://github.com/nilx-one/core?rev=77e7a73929de46a3e1b4bca830626baac45f8031#77e7a73929de46a3e1b4bca830626baac45f8031"
 dependencies = [
  "h3o",
  "serde",
