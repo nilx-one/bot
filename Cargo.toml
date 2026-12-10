@@ -15,7 +15,7 @@ base64 = "0.22"
 # Gzip of the map archive's directories and tiles.
 flate2 = "1"
 # Core's vector tile roads, walking graph and Special pickup choices.
-nilxone-contracts = { git = "https://github.com/nilx-one/core", rev = "f3adc429f71f0de5c44bb11119a6fe495b825499" }
+nilxone-contracts = { git = "https://github.com/nilx-one/core", rev = "77e7a73929de46a3e1b4bca830626baac45f8031" }
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
