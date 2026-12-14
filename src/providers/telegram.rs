@@ -25,7 +25,10 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use crate::{
     application::{PublicAction, classify_message},
-    login::{AvaiaProfile, ChatSession, LoginError, LoginGateway, ProfileSection, WalletProfile},
+    login::{
+        AvaiaProfile, AvatarBody, AvatarChoice, ChatSession, LoginError, LoginGateway,
+        ProfileSection, WalletProfile, press_action_id,
+    },
     ui::{Button, Panel, Screen, UiStore, View},
 };
 
@@ -65,6 +68,10 @@ fn markup(view: &View, revision: u64) -> InlineKeyboardMarkup {
                 Button::OpenLoginPage(label, url) => {
                     InlineKeyboardButton::web_app(*label, WebAppInfo { url: url.clone() })
                 }
+                Button::ChooseModel(label, body, model) => InlineKeyboardButton::callback(
+                    *label,
+                    format!("ui:{revision}:model:{}:{model}", body.key()),
+                ),
                 Button::OpenMiniApp => InlineKeyboardButton::web_app(
                     "Відкрити Mini App",
                     WebAppInfo {
@@ -432,6 +439,83 @@ fn callback_screen(
     panel?.callback_target(requester_id, message_id, data.unwrap_or_default())
 }
 
+/// The same gate for a 3D model press. Choosing still authorizes nothing in
+/// the bot: Core decides again whether this chat may dress the body.
+fn callback_model(
+    panel: Option<&Panel>,
+    private_chat: bool,
+    human_sender: bool,
+    requester_id: u64,
+    message_id: i32,
+    data: Option<&str>,
+) -> Option<(AvatarBody, &'static str)> {
+    if !private_chat || !human_sender {
+        return None;
+    }
+    panel?.model_choice(requester_id, message_id, data.unwrap_or_default())
+}
+
+/// The model line for a body: the catalogue's name, or that none is chosen.
+fn model_line(body: AvatarBody, model: Option<&str>) -> String {
+    let name = model
+        .and_then(|model| body.model(model))
+        .map_or("ще не обрано", |(_, label)| label);
+    format!("3D-модель · {name}")
+}
+
+async fn model_text(
+    host: &LoginGateway,
+    actor: u64,
+    chat: i64,
+    body: AvatarBody,
+) -> Result<Option<String>, LoginError> {
+    let current = match body {
+        AvatarBody::Bond => host
+            .own_profile(actor, chat)
+            .await?
+            .map(|profile| Some(profile.avatar_model)),
+        AvatarBody::Avaia => host
+            .read_profile::<AvaiaProfile>(actor, chat, ProfileSection::Avaia)
+            .await?
+            .map(|profile| profile.avaia.map(|avaia| avaia.avatar_model)),
+    };
+    Ok(current.map(|current| match current {
+        None => {
+            "Core поки не має даних про твою Avaia. Моделі зʼявляться, щойно вона буде створена."
+                .to_owned()
+        }
+        Some(model) => format!(
+            "{}
+
+Обери модель кнопкою нижче. Змінити її може лише активний клієнт.",
+            model_line(body, model.as_deref())
+        ),
+    }))
+}
+
+fn choice_notice(
+    body: AvatarBody,
+    model: &str,
+    outcome: Result<AvatarChoice, LoginError>,
+) -> String {
+    match outcome {
+        Ok(AvatarChoice::Stored) => format!(
+            "✓ Збережено · {}",
+            body.model(model).map_or(model, |(_, label)| label)
+        ),
+        Ok(AvatarChoice::SignInRequired) => "Щоб змінити модель, увійди через /login.".to_owned(),
+        Ok(AvatarChoice::Inactive) => {
+            "Змінити модель можна після передачі активності цьому чату.".to_owned()
+        }
+        Ok(AvatarChoice::AvaiaUnavailable) => "Avaia ще не створена.".to_owned(),
+        Ok(AvatarChoice::Frozen) => {
+            "Зараз триває передача активності між клієнтами. Спробуй, щойно вона завершиться."
+                .to_owned()
+        }
+        Err(_) => "Не вдалося змінити модель. Нічого не змінено — спробуй ще раз.".to_owned(),
+    }
+}
+
 async fn profile_text(
     host: &LoginGateway,
     actor: u64,
@@ -441,11 +525,12 @@ async fn profile_text(
     match section {
         ProfileSection::Bond => Ok(host.own_profile(actor, chat).await?.map(|profile| {
             format!(
-                "{}\n\nДосвід за даними клієнта\nBond · {} XP\nAvaia · {} XP",
+                "{}\n{}\n\nДосвід за даними клієнта\nBond · {} XP\nAvaia · {} XP",
                 profile
                     .pub_dress
                     .as_deref()
                     .unwrap_or("Без публічної адреси"),
+                model_line(AvatarBody::Bond, profile.avatar_model.as_deref()),
                 profile.experience.bond_xp,
                 profile.experience.avaia_xp,
             )
@@ -472,8 +557,11 @@ async fn profile_text(
                     },
                 );
                 format!(
-                    "{}\n{}\nОстання збережена позиція · {}",
-                    avaia.pub_dress, status, location
+                    "{}\n{}\n{}\nОстання збережена позиція · {}",
+                    avaia.pub_dress,
+                    status,
+                    model_line(AvatarBody::Avaia, avaia.avatar_model.as_deref()),
+                    location
                 )
             }))
         }
@@ -514,6 +602,37 @@ async fn show_profile(
     screen: Screen,
     login: Option<&LoginGateway>,
 ) -> ResponseResult<bool> {
+    show_profile_with(
+        bot,
+        state,
+        chat,
+        actor,
+        panel_at_request,
+        screen,
+        login,
+        None,
+    )
+    .await
+}
+
+/// `notice` is Core's answer to the press that led here, shown above the
+/// freshly read state.
+#[allow(clippy::too_many_arguments)]
+async fn show_profile_with(
+    bot: &Bot,
+    state: &SharedUi,
+    chat: ChatId,
+    actor: u64,
+    panel_at_request: (i32, u64),
+    screen: Screen,
+    login: Option<&LoginGateway>,
+    notice: Option<String>,
+) -> ResponseResult<bool> {
+    let picker = match screen {
+        Screen::BondModel => Some(AvatarBody::Bond),
+        Screen::AvaiaModel => Some(AvatarBody::Avaia),
+        _ => None,
+    };
     let (title, section, unavailable) = match screen {
         Screen::Bond => (
             "Bond",
@@ -530,17 +649,31 @@ async fn show_profile(
             ProfileSection::Wallet,
             "Інвентар недоступний. Спробуй /inventory ще раз.",
         ),
+        Screen::BondModel => (
+            "Bond · 3D-модель",
+            ProfileSection::Bond,
+            "Не вдалося отримати модель Bond. Спробуй ще раз.",
+        ),
+        Screen::AvaiaModel => (
+            "Avaia · 3D-модель",
+            ProfileSection::Avaia,
+            "Не вдалося отримати модель Avaia. Спробуй ще раз.",
+        ),
         _ => return Ok(false),
     };
-    let profile = match login {
-        Some(host) => profile_text(host, actor, chat.0, section).await,
-        None => Err(LoginError::Unavailable),
+    let profile = match (login, picker) {
+        (Some(host), Some(body)) => model_text(host, actor, chat.0, body).await,
+        (Some(host), None) => profile_text(host, actor, chat.0, section).await,
+        (None, _) => Err(LoginError::Unavailable),
     };
-    let detail = match profile {
+    let mut detail = match profile {
         Ok(Some(text)) => text,
         Ok(None) => "Щоб переглянути дані, увійди через /login.".to_owned(),
         Err(_) => unavailable.to_owned(),
     };
+    if let Some(notice) = notice {
+        detail = format!("{notice}\n\n{detail}");
+    }
     let text = format!("0x1 · {title}\n\n{detail}");
     let mut store = state.lock().await;
     if store.panels.get(&chat.0).is_some_and(|panel| {
@@ -891,6 +1024,43 @@ async fn handle_callback(
     };
     let chat = message.chat.id;
     let mut store = state.lock().await;
+    if let Some((body, model)) = callback_model(
+        store.panels.get(&chat.0),
+        message.chat.is_private(),
+        !query.from.is_bot,
+        query.from.id.0,
+        message.id.0,
+        query.data.as_deref(),
+    ) {
+        let action_id = press_action_id(&query.id.0);
+        bot.answer_callback_query(query.id).await?;
+        let panel = &store.panels[&chat.0];
+        let panel_at_request = (panel.message_id, panel.revision);
+        drop(store);
+        let outcome = match login.as_ref() {
+            Some(host) => {
+                host.choose_avatar_model(query.from.id.0, chat.0, &action_id, body, model)
+                    .await
+            }
+            None => Err(LoginError::Unavailable),
+        };
+        let screen = match body {
+            AvatarBody::Bond => Screen::BondModel,
+            AvatarBody::Avaia => Screen::AvaiaModel,
+        };
+        return show_profile_with(
+            &bot,
+            &state,
+            chat,
+            query.from.id.0,
+            panel_at_request,
+            screen,
+            login.as_ref(),
+            Some(choice_notice(body, model, outcome)),
+        )
+        .await
+        .map(|_| ());
+    }
     let screen = callback_screen(
         store.panels.get(&chat.0),
         message.chat.is_private(),
@@ -916,7 +1086,13 @@ async fn handle_callback(
             )
             .await?;
         }
-        Some(screen @ (Screen::Bond | Screen::Avaia | Screen::Inventory)) => {
+        Some(
+            screen @ (Screen::Bond
+            | Screen::Avaia
+            | Screen::Inventory
+            | Screen::BondModel
+            | Screen::AvaiaModel),
+        ) => {
             let panel = &store.panels[&chat.0];
             let panel_at_request = (panel.message_id, panel.revision);
             drop(store);
@@ -1316,6 +1492,29 @@ mod transport_integration_tests {
                     .unwrap();
                     continue;
                 }
+                if method == "avatar" {
+                    assert!(signed);
+                    assert_eq!(request_path, "/api/v1/telegram/avatar");
+                    // The fake host refuses the chassis as Core does for a
+                    // chat that is not the active client.
+                    if requests.last().unwrap().1["model"] == "avaia-cleaner" {
+                        let refusal = json!({"error": {"code": "chat_inactive"}}).to_string();
+                        write!(
+                            stream,
+                            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            refusal.len(),
+                            refusal
+                        )
+                        .unwrap();
+                    } else {
+                        write!(
+                            stream,
+                            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                    continue;
+                }
                 if matches!(method, "start" | "confirm" | "profile") {
                     assert!(signed);
                     if method == "profile" {
@@ -1354,7 +1553,8 @@ mod transport_integration_tests {
                             }}),
                             _ => json!({
                                 "pub_dress": "0x0sky",
-                                "experience": {"authority": "client", "bond_xp": 3, "avaia_xp": 5}
+                                "experience": {"authority": "client", "bond_xp": 3, "avaia_xp": 5},
+                                "avatar_model": "kai-study"
                             }),
                         }
                     } else {
@@ -1948,6 +2148,80 @@ mod transport_integration_tests {
         assert!(text.contains("0x0sky"));
         assert!(text.contains("Bond · 3 XP"));
         assert!(text.contains("Avaia · 5 XP"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_press_asks_core_and_shows_its_answer_above_the_current_model() {
+        let (bot, start_url, server) = telegram_and_core_api(
+            vec![
+                "answerCallbackQuery",
+                "avatar",
+                "profile",
+                "editMessageText",
+                "answerCallbackQuery",
+                "avatar",
+                "profile",
+                "editMessageText",
+                "answerCallbackQuery",
+            ],
+            false,
+        );
+        let host = LoginGateway::for_test(start_url);
+        let (state, path) = temp_ui();
+        state.lock().await.panels.insert(42, Panel::new(42, 100));
+
+        handle_callback(
+            bot.clone(),
+            callback(100, "ui:0:model:bond:kai-study"),
+            state.clone(),
+            Some(host.clone()),
+        )
+        .await
+        .unwrap();
+        handle_callback(
+            bot.clone(),
+            callback(100, "ui:1:model:avaia:avaia-cleaner"),
+            state.clone(),
+            Some(host.clone()),
+        )
+        .await
+        .unwrap();
+        // A press from the replaced revision reaches neither Core nor the panel.
+        handle_callback(
+            bot.clone(),
+            callback(100, "ui:1:model:bond:sky-study"),
+            state.clone(),
+            Some(host),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests[1].1,
+            json!({
+                "chat": {"version": 1, "provider": "telegram", "provider_actor_id": 42, "chat_id": 42},
+                "action_id": press_action_id("callback-test-id"),
+                "body": "bond",
+                "model": "kai-study"
+            })
+        );
+        let bond = requests[3].1["text"].as_str().unwrap();
+        assert!(bond.contains("✓ Збережено · Kai"), "{bond}");
+        assert!(bond.contains("3D-модель · Kai"), "{bond}");
+        let keyboard = requests[3].1["reply_markup"].to_string();
+        assert!(
+            keyboard.contains("ui:1:model:bond:dasha-v2-study"),
+            "{keyboard}"
+        );
+        assert!(!keyboard.contains("model:avaia:"), "{keyboard}");
+
+        assert_eq!(requests[5].1["body"], "avaia");
+        let avaia = requests[7].1["text"].as_str().unwrap();
+        assert!(avaia.contains("після передачі активності"), "{avaia}");
+        assert!(avaia.contains("3D-модель · ще не обрано"), "{avaia}");
+        assert_eq!(state.lock().await.panels[&42].screen, Screen::AvaiaModel);
         std::fs::remove_file(path).unwrap();
     }
 
