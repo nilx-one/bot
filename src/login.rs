@@ -141,6 +141,20 @@ pub enum AvatarChoice {
     Inactive,
     /// The Bond has no Avaia yet.
     AvaiaUnavailable,
+    /// A handoff between the owner's clients is under way.
+    Frozen,
+}
+
+/// The `action_id` of one press: the same for every delivery of that
+/// Telegram callback query, and different for every other press. Core applies
+/// one action at most once, so a retry cannot undo a later choice.
+#[must_use]
+pub fn press_action_id(callback_query_id: &str) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("nilxone/telegram-press/v1\n{callback_query_id}").as_bytes(),
+    );
+    encode_hex(&digest.as_ref()[..16])
 }
 
 #[derive(Deserialize)]
@@ -457,6 +471,7 @@ impl LoginGateway {
         &self,
         actor: u64,
         chat: i64,
+        action_id: &str,
         body: AvatarBody,
         model: &str,
     ) -> Result<AvatarChoice, LoginError> {
@@ -466,6 +481,7 @@ impl LoginGateway {
         #[derive(Serialize)]
         struct Choice<'a> {
             chat: ChatProfileRequest,
+            action_id: &'a str,
             body: AvatarBody,
             model: &'a str,
         }
@@ -477,6 +493,7 @@ impl LoginGateway {
                 chat_id: chat,
                 section: ProfileSection::Bond,
             },
+            action_id,
             body,
             model,
         };
@@ -500,6 +517,7 @@ impl LoginGateway {
             (reqwest::StatusCode::CONFLICT, Some("avaia_unavailable")) => {
                 Ok(AvatarChoice::AvaiaUnavailable)
             }
+            (reqwest::StatusCode::CONFLICT, Some("activation_frozen")) => Ok(AvatarChoice::Frozen),
             _ => Err(LoginError::Unavailable),
         }
     }
@@ -709,6 +727,18 @@ pub fn valid_ais_authorization_url(url: &Url, expected_callback: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_keeps_one_action_id_core_accepts() {
+        let id = press_action_id("4382bfdwdsb323b2d9");
+        assert_eq!(id.len(), 32);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(id, press_action_id("4382bfdwdsb323b2d9"));
+        assert_ne!(id, press_action_id("4382bfdwdsb323b2da"));
+    }
 
     const CALLBACK: &str = "https://nilx.one/api/v1/telegram/login/callback";
     const CHALLENGE: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN_12";

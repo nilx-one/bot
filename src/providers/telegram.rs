@@ -27,7 +27,7 @@ use crate::{
     application::{PublicAction, classify_message},
     login::{
         AvaiaProfile, AvatarBody, AvatarChoice, ChatSession, LoginError, LoginGateway,
-        ProfileSection, WalletProfile,
+        ProfileSection, WalletProfile, press_action_id,
     },
     ui::{Button, Panel, Screen, UiStore, View},
 };
@@ -508,6 +508,10 @@ fn choice_notice(
             "Змінити модель можна після передачі активності цьому чату.".to_owned()
         }
         Ok(AvatarChoice::AvaiaUnavailable) => "Avaia ще не створена.".to_owned(),
+        Ok(AvatarChoice::Frozen) => {
+            "Зараз триває передача активності між клієнтами. Спробуй, щойно вона завершиться."
+                .to_owned()
+        }
         Err(_) => "Не вдалося змінити модель. Нічого не змінено — спробуй ще раз.".to_owned(),
     }
 }
@@ -1028,13 +1032,14 @@ async fn handle_callback(
         message.id.0,
         query.data.as_deref(),
     ) {
+        let action_id = press_action_id(&query.id.0);
         bot.answer_callback_query(query.id).await?;
         let panel = &store.panels[&chat.0];
         let panel_at_request = (panel.message_id, panel.revision);
         drop(store);
         let outcome = match login.as_ref() {
             Some(host) => {
-                host.choose_avatar_model(query.from.id.0, chat.0, body, model)
+                host.choose_avatar_model(query.from.id.0, chat.0, &action_id, body, model)
                     .await
             }
             None => Err(LoginError::Unavailable),
@@ -2197,6 +2202,7 @@ mod transport_integration_tests {
             requests[1].1,
             json!({
                 "chat": {"version": 1, "provider": "telegram", "provider_actor_id": 42, "chat_id": 42},
+                "action_id": press_action_id("callback-test-id"),
                 "body": "bond",
                 "model": "kai-study"
             })
