@@ -26,6 +26,8 @@ pub const PASSWORD_CHANGE_URL: &str = "https://auth.aiaiaiai.org/password?client
 const LOCATION_PATH: &str = "/api/v1/telegram/location";
 /// `nilxone_api::bot_login::CHAT_PROFILE_PATH`.
 const PROFILE_PATH: &str = "/api/v1/telegram/profile";
+/// `nilxone_api::bot_login::CHAT_AVATAR_PATH`.
+const AVATAR_PATH: &str = "/api/v1/telegram/avatar";
 /// `nilxone_api::bot_login::CONFIRM_PATH`, on the same product host.
 const CONFIRM_PATH: &str = "/api/v1/telegram/login/confirm";
 
@@ -72,6 +74,73 @@ pub struct ChatSession {
 pub(crate) struct BondProfile {
     pub pub_dress: Option<String>,
     pub experience: ProfileExperience,
+    /// The Bond's 3D model, absent until one is chosen.
+    #[serde(default)]
+    pub avatar_model: Option<String>,
+}
+
+/// `nilxone_api::bot_login::ChatAvatarBody`: whose 3D model a choice names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarBody {
+    Bond,
+    Avaia,
+}
+
+impl AvatarBody {
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Bond => "bond",
+            Self::Avaia => "avaia",
+        }
+    }
+
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "bond" => Some(Self::Bond),
+            "avaia" => Some(Self::Avaia),
+            _ => None,
+        }
+    }
+
+    /// Core's catalogue, `BOND_AVATAR_MODELS` and `AVAIA_AVATAR_MODELS`,
+    /// with the names the web client shows. A Bond and its Avaia never share
+    /// a model; Core refuses any id outside its own list.
+    #[must_use]
+    pub const fn models(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Bond => &[
+                ("sky-study", "Sky"),
+                ("dasha-study", "Dasha"),
+                ("kai-study", "Kai"),
+                ("dasha-v2-study", "Dasha 2.0"),
+            ],
+            Self::Avaia => &[("avaia", "Avaia"), ("avaia-cleaner", "Avaia-прибиральниця")],
+        }
+    }
+
+    /// The catalogue's own id and name for `id`, if this body wears it.
+    #[must_use]
+    pub fn model(self, id: &str) -> Option<(&'static str, &'static str)> {
+        self.models()
+            .iter()
+            .copied()
+            .find(|(model, _)| *model == id)
+    }
+}
+
+/// Core's answer to a 3D model choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarChoice {
+    Stored,
+    /// The chat has no live session: `/login` first.
+    SignInRequired,
+    /// Another client of the owner is active.
+    Inactive,
+    /// The Bond has no Avaia yet.
+    AvaiaUnavailable,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +168,9 @@ pub(crate) struct OwnedAvaia {
     pub pub_dress: String,
     pub configured: bool,
     pub location: Option<AvaiaLocation>,
+    /// The Avaia's 3D model, absent until one is chosen.
+    #[serde(default)]
+    pub avatar_model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -374,6 +446,60 @@ impl LoginGateway {
         match response.status() {
             reqwest::StatusCode::NO_CONTENT => Ok(true),
             reqwest::StatusCode::CONFLICT => Ok(false),
+            _ => Err(LoginError::Unavailable),
+        }
+    }
+
+    /// Asks Core to dress the chat's Bond or its Avaia in `model`. Core
+    /// decides whether this chat may: a live session, the active client and
+    /// a model from the body's own catalogue.
+    pub(crate) async fn choose_avatar_model(
+        &self,
+        actor: u64,
+        chat: i64,
+        body: AvatarBody,
+        model: &str,
+    ) -> Result<AvatarChoice, LoginError> {
+        if chat <= 0 || i64::try_from(actor).ok() != Some(chat) || body.model(model).is_none() {
+            return Err(LoginError::InvalidResponse);
+        }
+        #[derive(Serialize)]
+        struct Choice<'a> {
+            chat: ChatProfileRequest,
+            body: AvatarBody,
+            model: &'a str,
+        }
+        let request = Choice {
+            chat: ChatProfileRequest {
+                version: 1,
+                provider: "telegram",
+                provider_actor_id: actor,
+                chat_id: chat,
+                section: ProfileSection::Bond,
+            },
+            body,
+            model,
+        };
+        let response = self.post_signed(AVATAR_PATH, &request).await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(AvatarChoice::Stored);
+        }
+        if status != reqwest::StatusCode::UNAUTHORIZED && status != reqwest::StatusCode::CONFLICT {
+            return Err(LoginError::Unavailable);
+        }
+        let refusal: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| LoginError::InvalidResponse)?;
+        match (status, refusal["error"]["code"].as_str()) {
+            (reqwest::StatusCode::UNAUTHORIZED, Some("provider_authentication_required")) => {
+                Ok(AvatarChoice::SignInRequired)
+            }
+            (reqwest::StatusCode::CONFLICT, Some("chat_inactive")) => Ok(AvatarChoice::Inactive),
+            (reqwest::StatusCode::CONFLICT, Some("avaia_unavailable")) => {
+                Ok(AvatarChoice::AvaiaUnavailable)
+            }
             _ => Err(LoginError::Unavailable),
         }
     }

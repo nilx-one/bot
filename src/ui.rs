@@ -13,7 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::login::ChatSession;
+use crate::login::{AvatarBody, ChatSession};
 
 const MAX_TRACKED_MESSAGES: usize = 96;
 
@@ -39,6 +39,10 @@ pub enum Screen {
     LoginFailed,
     /// Core opened this chat's own product session.
     SignedIn,
+    /// The Bond's 3D model picker.
+    BondModel,
+    /// The Avaia's 3D model picker.
+    AvaiaModel,
 }
 
 impl Screen {
@@ -60,6 +64,8 @@ impl Screen {
             Self::ConfirmLogin => "confirm_login",
             Self::LoginFailed => "login_failed",
             Self::SignedIn => "signed_in",
+            Self::BondModel => "bond_model",
+            Self::AvaiaModel => "avaia_model",
         }
     }
 
@@ -80,6 +86,8 @@ impl Screen {
             "confirm_login" => Some(Self::ConfirmLogin),
             "login_failed" => Some(Self::LoginFailed),
             "signed_in" => Some(Self::SignedIn),
+            "bond_model" => Some(Self::BondModel),
+            "avaia_model" => Some(Self::AvaiaModel),
             _ => None,
         }
     }
@@ -93,6 +101,8 @@ pub enum Button {
     /// page carries Telegram's proof of the sender. Not the game Mini App.
     OpenLoginPage(&'static str, Url),
     OpenMiniApp,
+    /// Asks Core to dress the body in a model of its own catalogue.
+    ChooseModel(&'static str, AvatarBody, &'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +225,36 @@ impl Panel {
         (fields.next().is_none() && rev == self.revision).then_some(destination)
     }
 
+    /// The 3D model a press from the current panel and revision asks for:
+    /// `ui:{rev}:model:{body}:{id}`, with an id from the body's catalogue.
+    /// The bot only forwards it; Core decides whether this chat may.
+    #[must_use]
+    pub fn model_choice(
+        &self,
+        requester_id: u64,
+        message_id: i32,
+        data: &str,
+    ) -> Option<(AvatarBody, &'static str)> {
+        if self.missing
+            || self.creation_pending
+            || requester_id != self.owner_id
+            || message_id != self.message_id
+        {
+            return None;
+        }
+        let mut fields = data.split(':');
+        if fields.next()? != "ui" {
+            return None;
+        }
+        let rev = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "model" {
+            return None;
+        }
+        let body = AvatarBody::from_key(fields.next()?)?;
+        let (model, _) = body.model(fields.next()?)?;
+        (fields.next().is_none() && rev == self.revision).then_some((body, model))
+    }
+
     /// The caller updates the local panel only after Telegram accepted the edit.
     pub fn change_screen(&mut self, screen: Screen, login_url: Option<Url>) {
         self.screen = screen;
@@ -315,6 +355,14 @@ impl Panel {
                 "Вхід не вдався або час на нього минув. Нічого не змінено — спробуй ще раз.",
             ),
             Screen::SignedIn => ("0x1 · Увійшли", signed_in.as_str()),
+            Screen::BondModel => (
+                "0x1 · Bond · 3D-модель",
+                "Не вдалося отримати модель Bond. Спробуй ще раз.",
+            ),
+            Screen::AvaiaModel => (
+                "0x1 · Avaia · 3D-модель",
+                "Не вдалося отримати модель Avaia. Спробуй ще раз.",
+            ),
         };
         let mut rows = Vec::new();
         if matches!(screen, Screen::Login | Screen::ConfirmLogin) {
@@ -335,6 +383,25 @@ impl Panel {
         }
         if screen == Screen::MiniApp {
             rows.push(vec![Button::OpenMiniApp]);
+        }
+        match screen {
+            Screen::Bond => rows.push(vec![Button::Navigate("3D-модель", Screen::BondModel)]),
+            Screen::Avaia => rows.push(vec![Button::Navigate("3D-модель", Screen::AvaiaModel)]),
+            Screen::BondModel | Screen::AvaiaModel => {
+                let body = if screen == Screen::BondModel {
+                    AvatarBody::Bond
+                } else {
+                    AvatarBody::Avaia
+                };
+                for pair in body.models().chunks(2) {
+                    rows.push(
+                        pair.iter()
+                            .map(|(model, label)| Button::ChooseModel(label, body, model))
+                            .collect(),
+                    );
+                }
+            }
+            _ => {}
         }
         if screen != Screen::Home {
             rows.push(vec![Button::Navigate("⌂ Головна", Screen::Home)]);
@@ -439,6 +506,95 @@ mod tests {
             panel.callback_target(42, 10, "ui:1:subscription"),
             Some(Screen::Subscription)
         );
+    }
+
+    #[test]
+    fn a_model_press_names_only_its_own_bodys_catalogue_on_the_current_panel() {
+        let mut panel = Panel::new(42, 10);
+        assert_eq!(
+            panel.model_choice(42, 10, "ui:0:model:bond:kai-study"),
+            Some((AvatarBody::Bond, "kai-study"))
+        );
+        assert_eq!(
+            panel.model_choice(42, 10, "ui:0:model:avaia:avaia-cleaner"),
+            Some((AvatarBody::Avaia, "avaia-cleaner"))
+        );
+        for refused in [
+            "ui:0:model:bond:avaia",
+            "ui:0:model:avaia:kai-study",
+            "ui:0:model:bond:robot",
+            "ui:0:model:pet:avaia",
+            "ui:0:model:bond:kai-study:extra",
+            "ui:0:bond_model",
+        ] {
+            assert_eq!(panel.model_choice(42, 10, refused), None, "{refused}");
+        }
+        assert_eq!(
+            panel.model_choice(43, 10, "ui:0:model:bond:kai-study"),
+            None
+        );
+        assert_eq!(
+            panel.model_choice(42, 11, "ui:0:model:bond:kai-study"),
+            None
+        );
+        assert_eq!(
+            panel.callback_target(42, 10, "ui:0:model:bond:kai-study"),
+            None
+        );
+        panel.change_screen(Screen::BondModel, None);
+        assert_eq!(
+            panel.model_choice(42, 10, "ui:0:model:bond:kai-study"),
+            None
+        );
+    }
+
+    #[test]
+    fn bond_and_avaia_lead_to_pickers_of_their_own_models() {
+        let panel = Panel::new(42, 10);
+        let has = |screen, wanted: &Button| {
+            panel
+                .view_for(screen, None, 1)
+                .rows
+                .iter()
+                .flatten()
+                .any(|button| button == wanted)
+        };
+        assert!(has(
+            Screen::Bond,
+            &Button::Navigate("3D-модель", Screen::BondModel)
+        ));
+        assert!(has(
+            Screen::Avaia,
+            &Button::Navigate("3D-модель", Screen::AvaiaModel)
+        ));
+        let choices = |screen| -> Vec<(AvatarBody, &str)> {
+            panel
+                .view_for(screen, None, 1)
+                .rows
+                .into_iter()
+                .flatten()
+                .filter_map(|button| match button {
+                    Button::ChooseModel(_, body, model) => Some((body, model)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            choices(Screen::BondModel),
+            AvatarBody::Bond
+                .models()
+                .iter()
+                .map(|(model, _)| (AvatarBody::Bond, *model))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            choices(Screen::AvaiaModel),
+            vec![
+                (AvatarBody::Avaia, "avaia"),
+                (AvatarBody::Avaia, "avaia-cleaner")
+            ]
+        );
+        assert!(choices(Screen::Bond).is_empty());
     }
 
     #[test]
