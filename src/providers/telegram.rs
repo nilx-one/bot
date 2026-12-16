@@ -27,7 +27,8 @@ use crate::{
     application::{PublicAction, classify_message},
     login::{
         AvaiaProfile, AvatarBody, AvatarChoice, ChatSession, LoginError, LoginGateway,
-        ProfileSection, WalletProfile, press_action_id,
+        ProfileSection, Subscription, SubscriptionProfile, SubscriptionTier, WalletProfile,
+        press_action_id,
     },
     ui::{Button, Panel, Screen, UiStore, View},
 };
@@ -542,18 +543,32 @@ async fn profile_text(
     section: ProfileSection,
 ) -> Result<Option<String>, LoginError> {
     match section {
-        ProfileSection::Bond => Ok(host.own_profile(actor, chat).await?.map(|profile| {
-            format!(
-                "{}\n{}\n\nДосвід за даними клієнта\nBond · {} XP\nAvaia · {} XP",
+        ProfileSection::Bond => {
+            let Some(profile) = host.own_profile(actor, chat).await? else {
+                return Ok(None);
+            };
+            // The subscription is a second read; its failure costs one line,
+            // not the profile.
+            let subscription = host
+                .read_profile::<SubscriptionProfile>(actor, chat, ProfileSection::Subscription)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|profile| profile.subscription);
+            Ok(Some(format!(
+                "{}\n{}\n{}\n\nДосвід за даними клієнта\nBond · {} XP\nAvaia · {} XP",
                 profile
                     .pub_dress
                     .as_deref()
                     .unwrap_or("Без публічної адреси"),
                 model_line(AvatarBody::Bond, profile.avatar_model.as_deref()),
+                subscription_line(subscription.as_ref()),
                 profile.experience.bond_xp,
                 profile.experience.avaia_xp,
-            )
-        })),
+            )))
+        }
+        // Only ever read as part of the Bond screen.
+        ProfileSection::Subscription => Ok(None),
         ProfileSection::Avaia => {
             let profile: Option<AvaiaProfile> = host.read_profile(actor, chat, section).await?;
             Ok(profile.map(|profile| {
@@ -610,6 +625,48 @@ async fn profile_text(
             }))
         }
     }
+}
+
+/// One line about the owner's subscription, as Core read it.
+fn subscription_line(subscription: Option<&Subscription>) -> String {
+    match subscription {
+        Some(Subscription::None) => "Підписка · немає".to_owned(),
+        Some(Subscription::Active {
+            tier,
+            tier_ends_at_ms,
+            ends_at_ms,
+        }) => {
+            let name = match tier {
+                SubscriptionTier::Special => "Special",
+                SubscriptionTier::Exclusive => "Exclusive",
+            };
+            let mut line = format!("Підписка · {name} до {}", utc_date(*tier_ends_at_ms));
+            if ends_at_ms > tier_ends_at_ms {
+                line.push_str(&format!(", далі Special до {}", utc_date(*ends_at_ms)));
+            }
+            line
+        }
+        Some(Subscription::Unknown) | None => "Підписка · дані недоступні".to_owned(),
+    }
+}
+
+/// `YYYY-MM-DD` in UTC for Unix milliseconds (days-from-civil inverse).
+fn utc_date(ms: u64) -> String {
+    let days = i64::try_from(ms / 86_400_000).unwrap_or(i64::MAX / 2) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 async fn show_profile(
@@ -1605,6 +1662,11 @@ mod transport_integration_tests {
                         json!({"authorization_url": url.as_str(), "expires_in_seconds": 300})
                     } else if method == "profile" {
                         match requests.last().unwrap().1["section"].as_str() {
+                            Some("subscription") => json!({"subscription": {
+                                "kind": "active", "tier": "exclusive",
+                                "tier_ends_at_ms": 1_798_675_200_000_u64,
+                                "ends_at_ms": 1_801_353_600_000_u64
+                            }}),
                             Some("wallet") => json!({"seeds": 51, "recent": [
                                 {"kind": "craft", "delta": -9, "at_ms": 2000},
                                 {"kind": "starter", "delta": 60, "at_ms": 1000}
@@ -2182,6 +2244,7 @@ mod transport_integration_tests {
             vec![
                 "answerCallbackQuery",
                 "profile",
+                "profile",
                 "editMessageText",
                 "answerCallbackQuery",
             ],
@@ -2207,8 +2270,13 @@ mod transport_integration_tests {
             requests[1].1,
             json!({"version": 1, "provider": "telegram", "provider_actor_id": 42, "chat_id": 42})
         );
-        let text = requests[2].1["text"].as_str().unwrap();
+        assert_eq!(requests[2].1["section"], "subscription");
+        let text = requests[3].1["text"].as_str().unwrap();
         assert!(text.contains("0x0sky"));
+        assert!(
+            text.contains("Підписка · Exclusive до 2026-12-31, далі Special до 2027-01-31"),
+            "{text}"
+        );
         assert!(text.contains("Bond · 3 XP"));
         assert!(text.contains("Avaia · 5 XP"));
         std::fs::remove_file(path).unwrap();
@@ -2461,5 +2529,39 @@ mod transport_integration_tests {
         assert!(panel.chat_session.is_none());
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod subscription_line_tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_utc_calendar_days() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(951_782_400_000), "2000-02-29");
+        assert_eq!(utc_date(1_798_761_599_999), "2026-12-31");
+        assert_eq!(utc_date(1_798_761_600_000), "2027-01-01");
+    }
+
+    #[test]
+    fn each_state_has_one_honest_line() {
+        assert_eq!(subscription_line(None), "Підписка · дані недоступні");
+        assert_eq!(
+            subscription_line(Some(&Subscription::Unknown)),
+            "Підписка · дані недоступні"
+        );
+        assert_eq!(
+            subscription_line(Some(&Subscription::None)),
+            "Підписка · немає"
+        );
+        assert_eq!(
+            subscription_line(Some(&Subscription::Active {
+                tier: SubscriptionTier::Special,
+                tier_ends_at_ms: 1_798_761_600_000,
+                ends_at_ms: 1_798_761_600_000,
+            })),
+            "Підписка · Special до 2027-01-01"
+        );
     }
 }
