@@ -27,8 +27,8 @@ use crate::{
     application::{PublicAction, classify_message},
     login::{
         AvaiaProfile, AvatarBody, AvatarChoice, ChatSession, LoginError, LoginGateway,
-        ProfileSection, Subscription, SubscriptionProfile, SubscriptionTier, WalletProfile,
-        press_action_id,
+        MembershipsProfile, ProfileSection, Subscription, SubscriptionProfile, SubscriptionTier,
+        WalletProfile, press_action_id,
     },
     ui::{Button, Panel, Screen, UiStore, View},
 };
@@ -555,8 +555,14 @@ async fn profile_text(
                 .ok()
                 .flatten()
                 .and_then(|profile| profile.subscription);
+            let memberships = host
+                .read_profile::<MembershipsProfile>(actor, chat, ProfileSection::Memberships)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|profile| profile.memberships);
             Ok(Some(format!(
-                "{}\n{}\n{}\n\nДосвід за даними клієнта\nBond · {} XP\nAvaia · {} XP",
+                "{}\n{}\n{}\n\nДосвід за даними клієнта\nBond · {} XP\nAvaia · {} XP\n\n{}",
                 profile
                     .pub_dress
                     .as_deref()
@@ -565,10 +571,11 @@ async fn profile_text(
                 subscription_line(subscription.as_ref()),
                 profile.experience.bond_xp,
                 profile.experience.avaia_xp,
+                memberships_block(memberships.as_deref()),
             )))
         }
         // Only ever read as part of the Bond screen.
-        ProfileSection::Subscription => Ok(None),
+        ProfileSection::Subscription | ProfileSection::Memberships => Ok(None),
         ProfileSection::Avaia => {
             let profile: Option<AvaiaProfile> = host.read_profile(actor, chat, section).await?;
             Ok(profile.map(|profile| {
@@ -647,6 +654,30 @@ fn subscription_line(subscription: Option<&Subscription>) -> String {
             line
         }
         Some(Subscription::Unknown) | None => "Підписка · дані недоступні".to_owned(),
+    }
+}
+
+/// The owner's organizations, at most ten, as Core listed them.
+fn memberships_block(memberships: Option<&[crate::login::Membership]>) -> String {
+    use std::fmt::Write as _;
+    match memberships {
+        None => "Організації · дані недоступні".to_owned(),
+        Some([]) => "Організації · немає".to_owned(),
+        Some(memberships) => {
+            let mut text = "Організації".to_owned();
+            for membership in memberships.iter().take(10) {
+                let _ = write!(
+                    text,
+                    "\n{} · {}",
+                    membership.business,
+                    membership.role_label()
+                );
+            }
+            if memberships.len() > 10 {
+                let _ = write!(text, "\n… і ще {}", memberships.len() - 10);
+            }
+            text
+        }
     }
 }
 
@@ -1662,6 +1693,10 @@ mod transport_integration_tests {
                         json!({"authorization_url": url.as_str(), "expires_in_seconds": 300})
                     } else if method == "profile" {
                         match requests.last().unwrap().1["section"].as_str() {
+                            Some("memberships") => json!({"memberships": [
+                                {"business": "0xda-market", "role": "owner"},
+                                {"business": "0x1agency", "role": "mystery_role"}
+                            ]}),
                             Some("subscription") => json!({"subscription": {
                                 "kind": "active", "tier": "exclusive",
                                 "tier_ends_at_ms": 1_798_675_200_000_u64,
@@ -2245,6 +2280,7 @@ mod transport_integration_tests {
                 "answerCallbackQuery",
                 "profile",
                 "profile",
+                "profile",
                 "editMessageText",
                 "answerCallbackQuery",
             ],
@@ -2271,7 +2307,12 @@ mod transport_integration_tests {
             json!({"version": 1, "provider": "telegram", "provider_actor_id": 42, "chat_id": 42})
         );
         assert_eq!(requests[2].1["section"], "subscription");
-        let text = requests[3].1["text"].as_str().unwrap();
+        assert_eq!(requests[3].1["section"], "memberships");
+        let text = requests[4].1["text"].as_str().unwrap();
+        assert!(
+            text.contains("Організації\n0xda-market · власник\n0x1agency · mystery_role"),
+            "{text}"
+        );
         assert!(text.contains("0x0sky"));
         assert!(
             text.contains("Підписка · Exclusive до 2026-12-31, далі Special до 2027-01-31"),
@@ -2542,6 +2583,22 @@ mod subscription_line_tests {
         assert_eq!(utc_date(951_782_400_000), "2000-02-29");
         assert_eq!(utc_date(1_798_761_599_999), "2026-12-31");
         assert_eq!(utc_date(1_798_761_600_000), "2027-01-01");
+    }
+
+    #[test]
+    fn memberships_are_listed_honestly_and_bounded() {
+        assert_eq!(memberships_block(None), "Організації · дані недоступні");
+        assert_eq!(memberships_block(Some(&[])), "Організації · немає");
+        let many: Vec<crate::login::Membership> = (0..12)
+            .map(|index| crate::login::Membership {
+                business: format!("0x1b{index:02}"),
+                role: "member".to_owned(),
+            })
+            .collect();
+        let text = memberships_block(Some(&many));
+        assert!(text.starts_with("Організації\n0x1b00 · учасник"));
+        assert!(text.contains("0x1b09 · учасник\n… і ще 2"));
+        assert!(!text.contains("0x1b10"));
     }
 
     #[test]
