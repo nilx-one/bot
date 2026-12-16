@@ -171,6 +171,35 @@ pub(crate) enum ProfileSection {
     Avaia,
     Wallet,
     Subscription,
+    Memberships,
+}
+
+/// The `memberships` profile section: the owner's own Business Bond
+/// memberships. `None` when the session has no bound Bond.
+#[derive(Deserialize)]
+pub(crate) struct MembershipsProfile {
+    pub memberships: Option<Vec<Membership>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Membership {
+    pub business: String,
+    pub role: String,
+}
+
+impl Membership {
+    /// Core's role value in Ukrainian; an unknown value is shown as is.
+    pub fn role_label(&self) -> &str {
+        match self.role.as_str() {
+            "member" => "учасник",
+            "special_member" => "спеціальний учасник",
+            "maintainer" => "супровідник",
+            "administrator" => "адміністратор",
+            "co_owner" => "співвласник",
+            "owner" => "власник",
+            other => other,
+        }
+    }
 }
 
 /// The `subscription` profile section: Core's projection of the owner's
