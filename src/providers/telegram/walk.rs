@@ -19,6 +19,29 @@ struct Checkpoint {
     remaining_ms: u64,
     arrived: bool,
     stopped: bool,
+    /// Core lost the run's executor (a restart) before arrival or stop.
+    #[serde(default)]
+    interrupted: bool,
+}
+
+/// The walk answer lists at most twelve routes and one checkpoint.
+const MAX_WALK_BYTES: usize = 8 * 1024;
+
+async fn bounded_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T, LoginError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| LoginError::Unavailable)?
+    {
+        if chunk.len() > MAX_WALK_BYTES - bytes.len() {
+            return Err(LoginError::InvalidResponse);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| LoginError::InvalidResponse)
 }
 
 pub(super) fn choice(panel: &Panel, data: &str) -> Option<Value> {
@@ -48,6 +71,17 @@ fn render(status: Status) -> View {
         None => "Маршрут ще не обрано.".to_owned(),
         Some(c) if c.arrived => "Avaia дійшла до кінця маршруту.".to_owned(),
         Some(c) if c.stopped => "Avaia зупинена.".to_owned(),
+        Some(c) if c.interrupted => {
+            rows.push(vec![Button::Walk(
+                "Зупинити".into(),
+                1,
+                json!({"kind": "stop", "run_id": c.run_id}),
+            )]);
+            format!(
+                "Маршрут перервано: сервер перезапускався, і Avaia стоїть за {} м до кінця. Зупини його або почни знову.",
+                c.remaining_mm.div_ceil(1000)
+            )
+        }
         Some(c) => {
             rows.push(vec![Button::Walk(
                 "Зупинити".into(),
@@ -88,13 +122,9 @@ async fn request(host: &LoginGateway, chat: i64, command: Value) -> Result<View,
     });
     let response = host.post_signed("/api/v1/telegram/walk", &body).await?;
     if response.status() == reqwest::StatusCode::OK {
-        return response
-            .json::<Status>()
-            .await
-            .map(render)
-            .map_err(|_| LoginError::InvalidResponse);
+        return bounded_json::<Status>(response).await.map(render);
     }
-    let reason = response.json::<Value>().await.unwrap_or_default();
+    let reason = bounded_json::<Value>(response).await.unwrap_or_default();
     let message = match reason["error"]["code"].as_str() {
         Some("sign_in") => "Спершу увійди через /login.",
         Some("inactive") => "Передай активність Telegram.",
@@ -141,6 +171,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_interrupted_run_says_so_and_offers_stop_and_a_new_start() {
+        let view = render(Status {
+            routes: vec!["gate".into()],
+            superseded: None,
+            checkpoint: Some(Checkpoint {
+                run_id: "lost".into(),
+                remaining_mm: 1500,
+                remaining_ms: 1000,
+                arrived: false,
+                stopped: false,
+                interrupted: true,
+            }),
+        });
+        assert!(view.text.contains("перервано"), "{}", view.text);
+        assert!(!view.text.contains("залишилося"));
+        let Button::Walk(_, _, stop) = &view.rows[1][0] else {
+            panic!();
+        };
+        assert_eq!(stop["kind"], "stop");
+        let Button::Walk(_, _, start) = &view.rows[2][0] else {
+            panic!();
+        };
+        assert_eq!(start["previous"], "lost");
+    }
+
+    #[test]
     fn binds_controls_to_shown_run() {
         let view = render(Status {
             routes: vec!["gate".into()],
@@ -151,6 +207,7 @@ mod tests {
                 remaining_ms: 999,
                 arrived: false,
                 stopped: false,
+                interrupted: false,
             }),
         });
         assert!(view.text.contains("2 м · 1 с"));
