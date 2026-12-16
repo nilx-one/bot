@@ -1566,14 +1566,26 @@ mod transport_integration_tests {
                     }
                     continue;
                 }
-                if matches!(method, "start" | "confirm" | "profile") {
+                if matches!(method, "start" | "confirm" | "profile" | "walk") {
                     assert!(signed);
-                    if method == "profile" {
-                        assert_eq!(request_path, "/api/v1/telegram/profile");
+                    if matches!(method, "profile" | "walk") {
+                        assert_eq!(request_path, format!("/api/v1/telegram/{method}"));
                     } else {
                         assert_eq!(request_path, format!("/api/v1/telegram/login/{method}"));
                     }
-                    let response = if method == "start" {
+                    let response = if method == "walk" {
+                        let command = &requests.last().unwrap().1["command"];
+                        let checkpoint = (command["kind"] != "read").then(|| {
+                            json!({
+                                "run_id": command["run_id"],
+                                "remaining_mm": 14000,
+                                "remaining_ms": 10000,
+                                "arrived": false,
+                                "stopped": command["kind"] == "stop",
+                            })
+                        });
+                        json!({"routes": ["gate"], "checkpoint": checkpoint})
+                    } else if method == "start" {
                         let mut url = url::Url::parse("https://auth.aiaiaiai.org/0x1").unwrap();
                         url.query_pairs_mut()
                             .append_pair("response_type", "code")
@@ -2297,6 +2309,47 @@ mod transport_integration_tests {
             market_points_text(Err(crate::market::MarketError::Unavailable))
                 .contains("Спробуй /xping ще раз")
         );
+    }
+
+    #[tokio::test]
+    async fn walk_uses_signed_requests_and_rejects_replayed_buttons() {
+        let (bot, url, server) = telegram_and_core_api(
+            vec![
+                "walk",
+                "editMessageText",
+                "deleteMessage",
+                "answerCallbackQuery",
+                "walk",
+                "editMessageText",
+                "answerCallbackQuery",
+                "answerCallbackQuery",
+                "walk",
+                "editMessageText",
+            ],
+            false,
+        );
+        let host = Some(LoginGateway::for_test(url));
+        let (state, path) = temp_ui();
+        state.lock().await.panels.insert(42, Panel::new(42, 100));
+        let message = incoming(101, "/walk");
+        handle_message(bot.clone(), message, state.clone(), host.clone())
+            .await
+            .unwrap();
+        for data in ["walk:1:2", "walk:1:2", "walk:2:1"] {
+            let press = callback(100, data);
+            handle_callback(bot.clone(), press, state.clone(), host.clone())
+                .await
+                .unwrap();
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].1["command"]["kind"], "read");
+        let start = &requests[4].1["command"];
+        assert_eq!(start["kind"], "start");
+        assert_eq!(start["route"], "gate");
+        assert_eq!(requests[8].1["command"]["kind"], "stop");
+        assert_eq!(requests[8].1["command"]["run_id"], start["run_id"]);
+        assert!(requests[9].1["text"].as_str().unwrap().contains("зупинена"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
