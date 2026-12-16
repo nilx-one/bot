@@ -21,14 +21,20 @@ struct Checkpoint {
 }
 
 pub(super) fn choice(panel: &Panel, data: &str) -> Option<Value> {
-    panel.last_view.as_ref()?.rows.iter().flatten().find_map(|b| {
-        if let Button::Walk(_, index, command) = b
-            && data == format!("walk:{}:{index}", panel.revision)
-        {
-            return Some(command.clone());
-        }
-        None
-    })
+    panel
+        .last_view
+        .as_ref()?
+        .rows
+        .iter()
+        .flatten()
+        .find_map(|b| {
+            if let Button::Walk(_, index, command) = b
+                && data == format!("walk:{}:{index}", panel.revision)
+            {
+                return Some(command.clone());
+            }
+            None
+        })
 }
 
 fn render(status: Status) -> View {
