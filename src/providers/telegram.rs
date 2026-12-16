@@ -44,6 +44,8 @@ const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// callback five more; after that the answer can only be a failure.
 const LOGIN_WAIT: Duration = Duration::from_secs(600);
 
+mod walk;
+
 type SharedUi = Arc<Mutex<UiStore>>;
 
 /// Only a private original message from a human may become a product command.
@@ -60,6 +62,10 @@ fn markup(view: &View, revision: u64) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(view.rows.iter().map(|row| {
         row.iter()
             .map(|button| match button {
+                Button::Walk(label, index, _) => InlineKeyboardButton::callback(
+                    label.clone(),
+                    format!("walk:{revision}:{index}"),
+                ),
                 Button::Navigate(label, target) => InlineKeyboardButton::callback(
                     *label,
                     format!("ui:{revision}:{}", target.key()),
@@ -190,6 +196,19 @@ async fn edit_panel_text(
     if let Some(text) = text {
         view.text = text;
     }
+    edit_view(bot, store, chat_id, screen, login_url, view, keyboard).await
+}
+
+async fn edit_view(
+    bot: &Bot,
+    store: &mut UiStore,
+    chat_id: ChatId,
+    screen: Screen,
+    login_url: Option<url::Url>,
+    view: View,
+    keyboard: InlineKeyboardMarkup,
+) -> ResponseResult<()> {
+    let panel = &store.panels[&chat_id.0];
     if !panel.missing && panel.screen == screen && panel.last_view.as_ref() == Some(&view) {
         return Ok(());
     }
@@ -993,6 +1012,13 @@ async fn render_command(
             )
             .await;
         }
+        PublicAction::Walk => {
+            let chat = message.chat.id;
+            let revision = store.panels[&chat.0].revision;
+            drop(store);
+            let command = serde_json::json!({"kind": "read"});
+            return walk::show(bot, state, chat, revision, login, command).await;
+        }
         PublicAction::MarketPoints => {
             let panel = &store.panels[&message.chat.id.0];
             let panel_at_request = (panel.message_id, panel.revision);
@@ -1024,6 +1050,31 @@ async fn handle_callback(
     };
     let chat = message.chat.id;
     let mut store = state.lock().await;
+    if let Some(data) = query.data.as_deref().filter(|d| d.starts_with("walk:")) {
+        bot.answer_callback_query(query.id.clone()).await?;
+        let Some(panel) = store.panels.get(&chat.0) else {
+            return Ok(());
+        };
+        if !message.chat.is_private()
+            || query.from.is_bot
+            || i64::try_from(query.from.id.0).ok() != Some(chat.0)
+            || panel.owner_id != query.from.id.0
+            || panel.message_id != message.id.0
+            || panel.missing
+        {
+            return Ok(());
+        }
+        let Some(mut command) = walk::choice(panel, data) else {
+            return Ok(());
+        };
+        if command["kind"] == "start" {
+            command["run_id"] = press_action_id(&query.id.0).into();
+        }
+        let revision = panel.revision;
+        drop(store);
+        walk::show(&bot, &state, chat, revision, login.as_ref(), command).await?;
+        return Ok(());
+    }
     if let Some((body, model)) = callback_model(
         store.panels.get(&chat.0),
         message.chat.is_private(),
@@ -1515,14 +1566,26 @@ mod transport_integration_tests {
                     }
                     continue;
                 }
-                if matches!(method, "start" | "confirm" | "profile") {
+                if matches!(method, "start" | "confirm" | "profile" | "walk") {
                     assert!(signed);
-                    if method == "profile" {
-                        assert_eq!(request_path, "/api/v1/telegram/profile");
+                    if matches!(method, "profile" | "walk") {
+                        assert_eq!(request_path, format!("/api/v1/telegram/{method}"));
                     } else {
                         assert_eq!(request_path, format!("/api/v1/telegram/login/{method}"));
                     }
-                    let response = if method == "start" {
+                    let response = if method == "walk" {
+                        let command = &requests.last().unwrap().1["command"];
+                        let checkpoint = (command["kind"] != "read").then(|| {
+                            json!({
+                                "run_id": command["run_id"],
+                                "remaining_mm": 14000,
+                                "remaining_ms": 10000,
+                                "arrived": false,
+                                "stopped": command["kind"] == "stop",
+                            })
+                        });
+                        json!({"routes": ["gate"], "checkpoint": checkpoint})
+                    } else if method == "start" {
                         let mut url = url::Url::parse("https://auth.aiaiaiai.org/0x1").unwrap();
                         url.query_pairs_mut()
                             .append_pair("response_type", "code")
@@ -2246,6 +2309,47 @@ mod transport_integration_tests {
             market_points_text(Err(crate::market::MarketError::Unavailable))
                 .contains("Спробуй /xping ще раз")
         );
+    }
+
+    #[tokio::test]
+    async fn walk_uses_signed_requests_and_rejects_replayed_buttons() {
+        let (bot, url, server) = telegram_and_core_api(
+            vec![
+                "walk",
+                "editMessageText",
+                "deleteMessage",
+                "answerCallbackQuery",
+                "walk",
+                "editMessageText",
+                "answerCallbackQuery",
+                "answerCallbackQuery",
+                "walk",
+                "editMessageText",
+            ],
+            false,
+        );
+        let host = Some(LoginGateway::for_test(url));
+        let (state, path) = temp_ui();
+        state.lock().await.panels.insert(42, Panel::new(42, 100));
+        let message = incoming(101, "/walk");
+        handle_message(bot.clone(), message, state.clone(), host.clone())
+            .await
+            .unwrap();
+        for data in ["walk:1:2", "walk:1:2", "walk:2:1"] {
+            let press = callback(100, data);
+            handle_callback(bot.clone(), press, state.clone(), host.clone())
+                .await
+                .unwrap();
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].1["command"]["kind"], "read");
+        let start = &requests[4].1["command"];
+        assert_eq!(start["kind"], "start");
+        assert_eq!(start["route"], "gate");
+        assert_eq!(requests[8].1["command"]["kind"], "stop");
+        assert_eq!(requests[8].1["command"]["run_id"], start["run_id"]);
+        assert!(requests[9].1["text"].as_str().unwrap().contains("зупинена"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

@@ -95,6 +95,7 @@ impl Screen {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Button {
+    Walk(String, usize, serde_json::Value),
     Navigate(&'static str, Screen),
     OpenUrl(&'static str, Url),
     /// The AIS sign-in page, opened inside Telegram as a Mini App so the
@@ -340,7 +341,7 @@ impl Panel {
             ),
             Screen::Help => (
                 "0x1 · Допомога",
-                "/start — увійти або головна\n/open — відкрити Mini App\n/login — повторити вхід\n/bond — мій профіль Bond\n/avaia — моя Avaia\n/inventory — інвентар і Seeds\n/xping — точки 0xda-market\n/subscription — підписка\nІнша навігація здійснюється кнопками цього повідомлення.",
+                "/start — увійти або головна\n/open — відкрити Mini App\n/login — повторити вхід\n/bond — мій профіль Bond\n/avaia — моя Avaia\n/walk — маршрут Avaia\n/inventory — інвентар і Seeds\n/xping — точки 0xda-market\n/subscription — підписка\nІнша навігація здійснюється кнопками цього повідомлення.",
             ),
             Screen::Unavailable => (
                 "0x1 · Недоступно",

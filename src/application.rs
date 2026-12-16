@@ -17,6 +17,7 @@ pub enum PublicAction {
     Subscription,
     OwnBond,
     OwnAvaia,
+    Walk,
     Inventory,
     MarketPoints,
     /// Requires verified AIS identity, Core product session and typed gateway.
@@ -41,6 +42,7 @@ pub fn classify_message(text: &str) -> PublicAction {
         "/login" => PublicAction::StartLogin,
         "/bond" => PublicAction::OwnBond,
         "/avaia" => PublicAction::OwnAvaia,
+        "/walk" => PublicAction::Walk,
         "/inventory" => PublicAction::Inventory,
         "/xping" => PublicAction::MarketPoints,
         "/subscription" => PublicAction::Subscription,
