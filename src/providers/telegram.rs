@@ -574,8 +574,18 @@ async fn profile_text(
                 memberships_block(memberships.as_deref()),
             )))
         }
+        ProfileSection::Subscription => {
+            let profile: Option<SubscriptionProfile> =
+                host.read_profile(actor, chat, section).await?;
+            Ok(profile.map(|profile| {
+                format!(
+                    "{}\n\nCore рахує підписку за тим самим годинником, що й сайт; бот нічого не обчислює сам.",
+                    subscription_line(profile.subscription.as_ref())
+                )
+            }))
+        }
         // Only ever read as part of the Bond screen.
-        ProfileSection::Subscription | ProfileSection::Memberships => Ok(None),
+        ProfileSection::Memberships => Ok(None),
         ProfileSection::Avaia => {
             let profile: Option<AvaiaProfile> = host.read_profile(actor, chat, section).await?;
             Ok(profile.map(|profile| {
@@ -750,6 +760,11 @@ async fn show_profile_with(
             "Avaia",
             ProfileSection::Avaia,
             "Дані Avaia недоступні. Спробуй /avaia ще раз.",
+        ),
+        Screen::Subscription => (
+            "Підписка",
+            ProfileSection::Subscription,
+            "Підписка недоступна. Спробуй ще раз.",
         ),
         Screen::Inventory => (
             "Інвентар",
@@ -1080,10 +1095,14 @@ async fn render_command(
             )
             .await?;
         }
-        PublicAction::OwnBond | PublicAction::OwnAvaia | PublicAction::Inventory => {
+        PublicAction::OwnBond
+        | PublicAction::OwnAvaia
+        | PublicAction::Inventory
+        | PublicAction::Subscription => {
             let screen = match action {
                 PublicAction::OwnAvaia => Screen::Avaia,
                 PublicAction::Inventory => Screen::Inventory,
+                PublicAction::Subscription => Screen::Subscription,
                 _ => Screen::Bond,
             };
             let panel = &store.panels[&message.chat.id.0];
@@ -1113,9 +1132,6 @@ async fn render_command(
             drop(store);
             return show_market_points(bot, state, message.chat.id, sender.id.0, panel_at_request)
                 .await;
-        }
-        PublicAction::Subscription => {
-            edit_panel(bot, &mut store, message.chat.id, Screen::Subscription, None).await?;
         }
         PublicAction::NeedsCore => {
             edit_panel(bot, &mut store, message.chat.id, Screen::Unavailable, None).await?;
@@ -1229,6 +1245,7 @@ async fn handle_callback(
             screen @ (Screen::Bond
             | Screen::Avaia
             | Screen::Inventory
+            | Screen::Subscription
             | Screen::BondModel
             | Screen::AvaiaModel),
         ) => {
@@ -2458,6 +2475,35 @@ mod transport_integration_tests {
         assert_eq!(requests[8].1["command"]["kind"], "stop");
         assert_eq!(requests[8].1["command"]["run_id"], start["run_id"]);
         assert!(requests[9].1["text"].as_str().unwrap().contains("зупинена"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_subscription_panel_shows_what_core_read() {
+        let (bot, start_url, server) = telegram_and_core_api(
+            vec!["answerCallbackQuery", "profile", "editMessageText"],
+            false,
+        );
+        let host = LoginGateway::for_test(start_url);
+        let (state, path) = temp_ui();
+        state.lock().await.panels.insert(42, Panel::new(42, 100));
+        handle_callback(
+            bot.clone(),
+            callback(100, "ui:0:subscription"),
+            state.clone(),
+            Some(host.clone()),
+        )
+        .await
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1].1["section"], "subscription");
+        let text = requests[2].1["text"].as_str().unwrap();
+        assert!(text.starts_with("0x1 · Підписка"), "{text}");
+        assert!(
+            text.contains("Підписка · Exclusive до 2026-12-31, далі Special до 2027-01-31"),
+            "{text}"
+        );
+        assert!(!text.contains("немає авторизованої проєкції"));
         std::fs::remove_file(path).unwrap();
     }
 
