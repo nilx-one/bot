@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 struct Status {
     routes: Vec<String>,
     checkpoint: Option<Checkpoint>,
+    superseded: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -64,7 +65,7 @@ fn render(status: Status) -> View {
         text.push_str("\nНемає доступних маршрутів.");
     } else {
         text.push_str("\nРух триватиме й зі згорнутим чатом до зупинки або прибуття.");
-        let previous = status.checkpoint.map(|c| c.run_id);
+        let previous = status.checkpoint.map(|c| c.run_id).or(status.superseded);
         for (index, route) in status.routes.into_iter().take(12).enumerate() {
             rows.push(vec![Button::Walk(
                 format!("Іти · {}", route.replace('_', " ")),
@@ -143,6 +144,7 @@ mod tests {
     fn binds_controls_to_shown_run() {
         let view = render(Status {
             routes: vec!["gate".into()],
+            superseded: None,
             checkpoint: Some(Checkpoint {
                 run_id: "previous".into(),
                 remaining_mm: 1201,
