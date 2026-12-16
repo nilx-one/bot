@@ -2170,7 +2170,7 @@ mod transport_integration_tests {
             requests[1].1["text"]
                 .as_str()
                 .unwrap()
-                .contains("Перенесення активної гри потребує підтвердження")
+                .contains("Mini App і цей чат — один клієнт")
         );
         assert_eq!(
             requests[1].1["reply_markup"]["inline_keyboard"][0][0],
@@ -2182,6 +2182,25 @@ mod transport_integration_tests {
         let store = state.lock().await;
         assert_eq!(store.panels.get(&42).unwrap().screen, Screen::MiniApp);
         drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_with_a_signed_in_host_asks_core_for_nothing() {
+        // The chat and the Mini App are one hosted client: /open neither
+        // starts a session nor files an activation request.
+        let (bot, start_url, server) = telegram_and_core_api(
+            vec!["sendMessage", "editMessageText", "deleteMessage"],
+            false,
+        );
+        let host = LoginGateway::for_test(start_url);
+        let (state, path) = temp_ui();
+        handle_message(bot, incoming(10, "/open"), state.clone(), Some(host))
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        let methods: Vec<&str> = requests.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(methods, ["sendMessage", "editMessageText", "deleteMessage"]);
         std::fs::remove_file(path).unwrap();
     }
 
