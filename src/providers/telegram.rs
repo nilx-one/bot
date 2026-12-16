@@ -44,6 +44,8 @@ const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// callback five more; after that the answer can only be a failure.
 const LOGIN_WAIT: Duration = Duration::from_secs(600);
 
+mod walk;
+
 type SharedUi = Arc<Mutex<UiStore>>;
 
 /// Only a private original message from a human may become a product command.
@@ -60,6 +62,10 @@ fn markup(view: &View, revision: u64) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(view.rows.iter().map(|row| {
         row.iter()
             .map(|button| match button {
+                Button::Walk(label, index, _) => InlineKeyboardButton::callback(
+                    label.clone(),
+                    format!("walk:{revision}:{index}"),
+                ),
                 Button::Navigate(label, target) => InlineKeyboardButton::callback(
                     *label,
                     format!("ui:{revision}:{}", target.key()),
@@ -190,6 +196,19 @@ async fn edit_panel_text(
     if let Some(text) = text {
         view.text = text;
     }
+    edit_view(bot, store, chat_id, screen, login_url, view, keyboard).await
+}
+
+async fn edit_view(
+    bot: &Bot,
+    store: &mut UiStore,
+    chat_id: ChatId,
+    screen: Screen,
+    login_url: Option<url::Url>,
+    view: View,
+    keyboard: InlineKeyboardMarkup,
+) -> ResponseResult<()> {
+    let panel = &store.panels[&chat_id.0];
     if !panel.missing && panel.screen == screen && panel.last_view.as_ref() == Some(&view) {
         return Ok(());
     }
@@ -993,6 +1012,13 @@ async fn render_command(
             )
             .await;
         }
+        PublicAction::Walk => {
+            let chat = message.chat.id;
+            let revision = store.panels[&chat.0].revision;
+            drop(store);
+            let command = serde_json::json!({"kind": "read"});
+            return walk::show(bot, state, chat, revision, login, command).await;
+        }
         PublicAction::MarketPoints => {
             let panel = &store.panels[&message.chat.id.0];
             let panel_at_request = (panel.message_id, panel.revision);
@@ -1024,6 +1050,31 @@ async fn handle_callback(
     };
     let chat = message.chat.id;
     let mut store = state.lock().await;
+    if let Some(data) = query.data.as_deref().filter(|d| d.starts_with("walk:")) {
+        bot.answer_callback_query(query.id.clone()).await?;
+        let Some(panel) = store.panels.get(&chat.0) else {
+            return Ok(());
+        };
+        if !message.chat.is_private()
+            || query.from.is_bot
+            || i64::try_from(query.from.id.0).ok() != Some(chat.0)
+            || panel.owner_id != query.from.id.0
+            || panel.message_id != message.id.0
+            || panel.missing
+        {
+            return Ok(());
+        }
+        let Some(mut command) = walk::choice(panel, data) else {
+            return Ok(());
+        };
+        if command["kind"] == "start" {
+            command["run_id"] = press_action_id(&query.id.0).into();
+        }
+        let revision = panel.revision;
+        drop(store);
+        walk::show(&bot, &state, chat, revision, login.as_ref(), command).await?;
+        return Ok(());
+    }
     if let Some((body, model)) = callback_model(
         store.panels.get(&chat.0),
         message.chat.is_private(),
