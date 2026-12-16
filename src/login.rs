@@ -170,6 +170,35 @@ pub(crate) enum ProfileSection {
     Bond,
     Avaia,
     Wallet,
+    Subscription,
+}
+
+/// The `subscription` profile section: Core's projection of the owner's
+/// subscription clock. `None` when the session has no bound Bond.
+#[derive(Deserialize)]
+pub(crate) struct SubscriptionProfile {
+    pub subscription: Option<Subscription>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Subscription {
+    None,
+    Active {
+        tier: SubscriptionTier,
+        tier_ends_at_ms: u64,
+        ends_at_ms: u64,
+    },
+    /// Core could not read the clock, or a kind this bot does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SubscriptionTier {
+    Special,
+    Exclusive,
 }
 
 #[derive(Deserialize)]
