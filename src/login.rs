@@ -112,10 +112,9 @@ impl AvatarBody {
     pub const fn models(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Bond => &[
-                ("sky-study", "Sky"),
-                ("dasha-study", "Dasha"),
+                ("eva-study", "Eva"),
+                ("adam-study", "Adam"),
                 ("kai-study", "Kai"),
-                ("dasha-v2-study", "Dasha 2.0"),
             ],
             Self::Avaia => &[("avaia", "Avaia"), ("avaia-cleaner", "Avaia-прибиральниця")],
         }

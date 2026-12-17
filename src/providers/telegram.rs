@@ -2398,7 +2398,7 @@ mod transport_integration_tests {
         // A press from the replaced revision reaches neither Core nor the panel.
         handle_callback(
             bot.clone(),
-            callback(100, "ui:1:model:bond:sky-study"),
+            callback(100, "ui:1:model:bond:adam-study"),
             state.clone(),
             Some(host),
         )
@@ -2419,10 +2419,7 @@ mod transport_integration_tests {
         assert!(bond.contains("✓ Збережено · Kai"), "{bond}");
         assert!(bond.contains("3D-модель · Kai"), "{bond}");
         let keyboard = requests[3].1["reply_markup"].to_string();
-        assert!(
-            keyboard.contains("ui:1:model:bond:dasha-v2-study"),
-            "{keyboard}"
-        );
+        assert!(keyboard.contains("ui:1:model:bond:eva-study"), "{keyboard}");
         assert!(!keyboard.contains("model:avaia:"), "{keyboard}");
 
         assert_eq!(requests[5].1["body"], "avaia");
