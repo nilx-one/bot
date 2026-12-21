@@ -344,8 +344,14 @@ fn outcome(approve: bool, answered: &Answered) -> (&'static str, bool, Option<bo
             true,
             Some(*active),
         ),
-        Answered::State { state, active } if approve && *active && state == "authenticated_active" => {
-            ("Запит оброблено. Цей чат залишається активним.", true, Some(true))
+        Answered::State { state, active }
+            if approve && *active && state == "authenticated_active" =>
+        {
+            (
+                "Запит оброблено. Цей чат залишається активним.",
+                true,
+                Some(true),
+            )
         }
         Answered::State { active, .. } if approve => ("Запит уже не чинний.", true, Some(*active)),
         Answered::State { active, .. } => (
