@@ -141,7 +141,7 @@ fn origin(label: Option<&str>, place: Option<&str>) -> String {
     let device = shown(label).unwrap_or("іншого пристрою");
     match shown(place) {
         Some(place) => format!("{device} — {place}"),
-        None => device.to_owned(),
+        None => format!("{device} — місто невідоме"),
     }
 }
 
@@ -167,7 +167,7 @@ fn render(notification: &Notification) -> Option<(ChatId, String, InlineKeyboard
                 .filter(|id| valid_request_id(id))?;
             (
                 format!(
-                    "Було помічено спробу увійти з {from}.\n\nЯкщо це ви, дозвольте — і гра продовжиться там. Відповісти можна протягом 15 хвилин."
+                    "Було помічено спробу увійти з {from}.\n\nПідтвердьте лише власний вхід. Для нативного застосунку це перенесе гру. Відповісти можна протягом 15 хвилин."
                 ),
                 vec![
                     vec![
@@ -344,6 +344,15 @@ fn outcome(approve: bool, answered: &Answered) -> (&'static str, bool, Option<bo
             true,
             Some(*active),
         ),
+        Answered::State { state, active }
+            if approve && *active && state == "authenticated_active" =>
+        {
+            (
+                "Запит оброблено. Цей чат залишається активним.",
+                true,
+                Some(true),
+            )
+        }
         Answered::State { active, .. } if approve => ("Запит уже не чинний.", true, Some(*active)),
         Answered::State { active, .. } => (
             "Відхилено. Якщо це були не ви, змініть пароль.",
@@ -488,7 +497,7 @@ mod tests {
         let (_, text, markup) = render(&notification(Kind::SignInAttemptMissed, None)).unwrap();
         assert_eq!(
             text,
-            "Було помічено спробу увійти з Mac · Safari. Ви не відповіли протягом 15 хвилин."
+            "Було помічено спробу увійти з Mac · Safari — місто невідоме. Ви не відповіли протягом 15 хвилин."
         );
         assert_eq!(
             buttons(&markup),
@@ -538,6 +547,12 @@ mod tests {
                 Some(false)
             )
         );
+        let joined = read_answer(
+            StatusCode::OK,
+            br#"{"state":"authenticated_active","active":true}"#,
+        );
+        assert_eq!(outcome(true, &joined).2, Some(true));
+        assert_ne!(outcome(true, &joined).0, "Запит уже не чинний.");
         for refused in [
             StatusCode::UNAUTHORIZED,
             StatusCode::NOT_FOUND,
